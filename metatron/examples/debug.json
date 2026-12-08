@@ -1,0 +1,65 @@
+{
+  "mode": "Standard",
+  "max_parallel": 2,
+  "max_dispatches": 10,
+  "tasks": [
+    {
+      "id": "R1",
+      "role": "SCOUT",
+      "archangel": "URIEL",
+      "goal": "Reproduce the reported crash safely and isolate likely root cause",
+      "depends_on": [],
+      "reads": [
+        "."
+      ],
+      "writes": [],
+      "checks": [
+        "Reproduction steps, logs and exact failure location recorded"
+      ],
+      "skills": [
+        "systematic-debugging"
+      ]
+    },
+    {
+      "id": "F1",
+      "role": "FORGE",
+      "archangel": "MICHAEL",
+      "goal": "Implement the minimal root-cause fix and focused regression test",
+      "depends_on": [
+        "R1"
+      ],
+      "reads": [
+        "."
+      ],
+      "writes": [
+        "src",
+        "tests"
+      ],
+      "checks": [
+        "Regression test fails before fix when feasible and passes after fix"
+      ],
+      "skills": [
+        "test-driven-development"
+      ]
+    },
+    {
+      "id": "S1",
+      "role": "SENTINEL",
+      "archangel": "RAPHAEL",
+      "goal": "Independently inspect the fix, edge cases and regression risk",
+      "depends_on": [
+        "F1"
+      ],
+      "reads": [
+        "."
+      ],
+      "writes": [],
+      "checks": [
+        "Diff and relevant checks inspected with evidence"
+      ],
+      "skills": [
+        "code-review"
+      ]
+    }
+  ]
+}

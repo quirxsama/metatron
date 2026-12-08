@@ -1,0 +1,16 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "agents": {
+    "build": {
+      "permissions": [
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "uriel", "effect": "allow" },
+        { "action": "subagent", "resource": "jophiel", "effect": "allow" },
+        { "action": "subagent", "resource": "raziel", "effect": "allow" },
+        { "action": "subagent", "resource": "michael", "effect": "allow" },
+        { "action": "subagent", "resource": "gabriel", "effect": "allow" },
+        { "action": "subagent", "resource": "raphael", "effect": "allow" }
+      ]
+    }
+  }
+}

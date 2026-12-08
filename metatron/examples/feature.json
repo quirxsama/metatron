@@ -1,0 +1,157 @@
+{
+  "mode": "Orchestra",
+  "max_parallel": 6,
+  "max_dispatches": 24,
+  "tasks": [
+    {
+      "id": "R1",
+      "role": "SCOUT",
+      "archangel": "URIEL",
+      "goal": "Map the current API, UI, project conventions and acceptance requirements",
+      "depends_on": [],
+      "reads": [
+        "."
+      ],
+      "writes": [],
+      "checks": [
+        "Findings cite exact files and identify unknowns"
+      ],
+      "skills": [
+        "research"
+      ]
+    },
+    {
+      "id": "A1",
+      "role": "ARCHITECT",
+      "archangel": "RAZIEL",
+      "goal": "Define API, data-flow, integration and test contracts",
+      "depends_on": [
+        "R1"
+      ],
+      "reads": [
+        "src/api",
+        "src/domain",
+        "docs/architecture.md"
+      ],
+      "writes": [
+        "docs/feature-architecture.md"
+      ],
+      "checks": [
+        "Interfaces, dependencies, error paths and acceptance criteria are explicit"
+      ],
+      "skills": [
+        "writing-plans"
+      ]
+    },
+    {
+      "id": "D1",
+      "role": "VISIONARY",
+      "archangel": "JOPHIEL",
+      "goal": "Define the UI design and interaction contract for the feature",
+      "depends_on": [
+        "R1"
+      ],
+      "reads": [
+        "src/ui",
+        "docs/design-system.md"
+      ],
+      "writes": [
+        "docs/feature-design.md"
+      ],
+      "checks": [
+        "Responsive behavior, states, accessibility and visual direction are measurable"
+      ],
+      "skills": [
+        "impeccable"
+      ]
+    },
+    {
+      "id": "F1",
+      "role": "FORGE",
+      "archangel": "MICHAEL",
+      "goal": "Implement the API feature using the accepted architecture contract",
+      "depends_on": [
+        "A1"
+      ],
+      "reads": [
+        "docs/feature-architecture.md",
+        "src/api"
+      ],
+      "writes": [
+        "src/api",
+        "tests/api"
+      ],
+      "checks": [
+        "Relevant API tests pass and diff stays within assigned paths"
+      ],
+      "skills": [
+        "test-driven-development"
+      ]
+    },
+    {
+      "id": "F2",
+      "role": "FORGE",
+      "archangel": "MICHAEL",
+      "goal": "Implement the UI feature to the accepted design contract",
+      "depends_on": [
+        "A1",
+        "D1"
+      ],
+      "reads": [
+        "docs/feature-architecture.md",
+        "docs/feature-design.md",
+        "src/ui"
+      ],
+      "writes": [
+        "src/ui",
+        "tests/ui"
+      ],
+      "checks": [
+        "Relevant UI tests pass and all required design states are implemented"
+      ],
+      "skills": [
+        "antislop-ui"
+      ]
+    },
+    {
+      "id": "S1",
+      "role": "SENTINEL",
+      "archangel": "RAPHAEL",
+      "goal": "Independently review integrated technical changes and acceptance criteria",
+      "depends_on": [
+        "F1",
+        "F2"
+      ],
+      "reads": [
+        "."
+      ],
+      "writes": [],
+      "checks": [
+        "Actual diff and relevant tests are inspected; findings are severity-ranked"
+      ],
+      "skills": [
+        "code-review"
+      ]
+    },
+    {
+      "id": "O1",
+      "role": "ORACLE",
+      "archangel": "GABRIEL",
+      "goal": "Verify the integrated rendered UI and core user journey",
+      "depends_on": [
+        "F1",
+        "F2"
+      ],
+      "reads": [
+        "."
+      ],
+      "writes": [],
+      "checks": [
+        "Real rendered workflow and representative viewport evidence or NOT RUN reason"
+      ],
+      "skills": [
+        "impeccable"
+      ]
+    }
+  ]
+}

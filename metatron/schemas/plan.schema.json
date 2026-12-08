@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:metatron:3.0.0:plan.schema.json",
+  "title": "Metatron 3.0 Run Plan",
+  "type": "object",
+  "required": ["mode", "max_parallel", "max_dispatches", "tasks"],
+  "properties": {
+    "run_id": {"type": "string", "minLength": 1},
+    "objective": {"type": "string", "minLength": 1},
+    "risk": {"enum": ["low", "medium", "high", "critical"]},
+    "approvals": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "notes": {"type": "array", "items": {"type": "string"}},
+    "mode": {"enum": ["Lite", "Standard", "Orchestra"]},
+    "max_parallel": {"type": "integer", "minimum": 1, "maximum": 10},
+    "max_dispatches": {"type": "integer", "minimum": 1, "maximum": 40},
+    "tasks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["id", "role", "archangel", "goal", "depends_on", "reads", "writes", "checks", "skills"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},
+          "role": {"enum": ["SCOUT", "VISIONARY", "ARCHITECT", "FORGE", "ORACLE", "SENTINEL"]},
+          "archangel": {"enum": ["URIEL", "JOPHIEL", "RAZIEL", "MICHAEL", "GABRIEL", "RAPHAEL"]},
+          "goal": {"type": "string", "minLength": 1},
+          "non_goals": {"type": "array", "items": {"type": "string"}},
+          "depends_on": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+          "reads": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+          "writes": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+          "checks": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+          "skills": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+          "approvals": {"type": "array", "items": {"type": "string"}},
+          "stop_conditions": {"type": "array", "items": {"type": "string"}}
+        },
+        "additionalProperties": false,
+        "allOf": [
+          {"if": {"properties": {"role": {"const": "SCOUT"}}, "required": ["role"]}, "then": {"properties": {"archangel": {"const": "URIEL"}, "writes": {"maxItems": 0}}}},
+          {"if": {"properties": {"role": {"const": "VISIONARY"}}, "required": ["role"]}, "then": {"properties": {"archangel": {"const": "JOPHIEL"}, "writes": {"items": {"pattern": "\\.md$"}}}}},
+          {"if": {"properties": {"role": {"const": "ARCHITECT"}}, "required": ["role"]}, "then": {"properties": {"archangel": {"const": "RAZIEL"}, "writes": {"items": {"pattern": "\\.md$"}}}}},
+          {"if": {"properties": {"role": {"const": "FORGE"}}, "required": ["role"]}, "then": {"properties": {"archangel": {"const": "MICHAEL"}}}},
+          {"if": {"properties": {"role": {"const": "ORACLE"}}, "required": ["role"]}, "then": {"properties": {"archangel": {"const": "GABRIEL"}, "writes": {"maxItems": 0}}}},
+          {"if": {"properties": {"role": {"const": "SENTINEL"}}, "required": ["role"]}, "then": {"properties": {"archangel": {"const": "RAPHAEL"}, "writes": {"maxItems": 0}}}}
+        ]
+      }
+    }
+  },
+  "allOf": [
+    {"if": {"properties": {"mode": {"const": "Lite"}}, "required": ["mode"]}, "then": {"properties": {"max_parallel": {"maximum": 1}, "max_dispatches": {"maximum": 1}}}},
+    {"if": {"properties": {"mode": {"const": "Standard"}}, "required": ["mode"]}, "then": {"properties": {"max_parallel": {"maximum": 4}, "max_dispatches": {"maximum": 12}}}}
+  ],
+  "additionalProperties": false
+}

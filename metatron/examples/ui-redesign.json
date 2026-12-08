@@ -1,0 +1,158 @@
+{
+  "mode": "Orchestra",
+  "max_parallel": 5,
+  "max_dispatches": 24,
+  "tasks": [
+    {
+      "id": "R1",
+      "role": "SCOUT",
+      "archangel": "URIEL",
+      "goal": "Inventory current screens, flows, design tokens, constraints and known UX issues",
+      "depends_on": [],
+      "reads": [
+        "."
+      ],
+      "writes": [],
+      "checks": [
+        "Screen/flow inventory with cited evidence"
+      ],
+      "skills": [
+        "research"
+      ]
+    },
+    {
+      "id": "A1",
+      "role": "ARCHITECT",
+      "archangel": "RAZIEL",
+      "goal": "Define component boundaries, data contracts and implementation sequence",
+      "depends_on": [
+        "R1"
+      ],
+      "reads": [
+        "src/api",
+        "src/domain",
+        "src/state"
+      ],
+      "writes": [
+        "docs/redesign-architecture.md"
+      ],
+      "checks": [
+        "Interfaces and non-visual constraints documented"
+      ],
+      "skills": [
+        "writing-plans"
+      ]
+    },
+    {
+      "id": "D1",
+      "role": "VISIONARY",
+      "archangel": "JOPHIEL",
+      "goal": "Create an approved design contract for all redesign surfaces",
+      "depends_on": [
+        "R1"
+      ],
+      "reads": [
+        "src/ui",
+        "public",
+        "docs/design-system.md"
+      ],
+      "writes": [
+        "docs/redesign-design.md"
+      ],
+      "checks": [
+        "Direction, typography, tokens, responsive rules, states and accessibility criteria documented"
+      ],
+      "skills": [
+        "impeccable",
+        "antislop-ui"
+      ]
+    },
+    {
+      "id": "F1",
+      "role": "FORGE",
+      "archangel": "MICHAEL",
+      "goal": "Implement shared tokens and layout primitives",
+      "depends_on": [
+        "A1",
+        "D1"
+      ],
+      "reads": [
+        "docs/redesign-architecture.md",
+        "docs/redesign-design.md",
+        "src/styles"
+      ],
+      "writes": [
+        "src/styles",
+        "src/components/layout"
+      ],
+      "checks": [
+        "Build and focused component tests pass"
+      ],
+      "skills": [
+        "antislop-ui"
+      ]
+    },
+    {
+      "id": "F2",
+      "role": "FORGE",
+      "archangel": "MICHAEL",
+      "goal": "Implement redesigned page surfaces using shared primitives",
+      "depends_on": [
+        "F1"
+      ],
+      "reads": [
+        "docs/redesign-architecture.md",
+        "docs/redesign-design.md",
+        "src/pages"
+      ],
+      "writes": [
+        "src/pages",
+        "tests/pages"
+      ],
+      "checks": [
+        "Primary flows and page tests pass"
+      ],
+      "skills": [
+        "test-driven-development"
+      ]
+    },
+    {
+      "id": "O1",
+      "role": "ORACLE",
+      "archangel": "GABRIEL",
+      "goal": "Inspect integrated design at mobile, tablet and desktop viewports",
+      "depends_on": [
+        "F2"
+      ],
+      "reads": [
+        "."
+      ],
+      "writes": [],
+      "checks": [
+        "Screenshots, reproducible UX findings and accessibility observations or NOT RUN"
+      ],
+      "skills": [
+        "impeccable"
+      ]
+    },
+    {
+      "id": "S1",
+      "role": "SENTINEL",
+      "archangel": "RAPHAEL",
+      "goal": "Review integrated redesign for regressions, performance, semantics and maintainability",
+      "depends_on": [
+        "F2"
+      ],
+      "reads": [
+        "."
+      ],
+      "writes": [],
+      "checks": [
+        "Actual diff and relevant checks independently inspected"
+      ],
+      "skills": [
+        "code-review"
+      ]
+    }
+  ]
+}
