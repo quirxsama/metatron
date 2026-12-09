@@ -28,12 +28,30 @@ sh adapters/opencode/install.sh --global
 
 Use `--replace` only when you intend to replace existing agent definitions. Backups are
 stored under `~/.local/state/metatron/opencode-agent-backups/` by default. Set
-`METATRON_OPENCODE_BACKUP_ROOT` to change that location. Project-local profiles are usually
-preferable when the prompts should be versioned with the project.
+`METATRON_OPENCODE_BACKUP_ROOT` to change that location. If redistributing the profiles,
+include the repository's [MIT notice](../../LICENSE).
 
 Project-local profiles are usually preferable when the role prompts should be versioned
 with the project. Global profiles make the same six agents available across projects.
 Review existing files before copying; do not overwrite custom agents blindly.
+
+## Optional Community alpha observer
+
+The native profiles are separate from the Linux Rust CLI and local MCP observer.
+Installing the profiles does not register an MCP server or automatically dispatch
+workers. For the operator-led CLI sequence, see the [Community alpha workflow](../../README.md#community-alpha-operator-led-linux-workflow).
+
+The existing MCP observer takes these arguments:
+
+```text
+metatron-mcp <checkpoint-directory> observer <run-id> <backend> <worktree> <sha1|sha256>
+```
+
+Use the private checkpoint directory, not the checkpoint file. Use the launch argument
+array from `metatron status` JSON, with each argument kept separate. Follow the [trusted launcher requirements](../../crates/metatron-mcp/README.md).
+The observer exposes `status` only. Check the installed OpenCode version and verify
+its local MCP configuration format in an isolated environment before opting in; no
+global or project configuration changes are required for the CLI workflow.
 
 ## Permission template
 

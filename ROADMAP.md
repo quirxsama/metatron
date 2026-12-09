@@ -150,9 +150,11 @@ MVP-GIT and MVP-ENTRY use separate ceilings of 4 development, 2 remediation and 
 | MVP-ENTRY | D1 | Development | RAZIEL: entry point and fresh-install acceptance contract (`ses_da359bc08ffeDgKSvluXRjzWOg`) |
 | MVP-ENTRY | D2 | Development | MICHAEL: installer and first-run documentation (`ses_da357a424ffecx24gWS4fusKul`) |
 | MVP-ENTRY | D3 | Development | MICHAEL: native CLI and subprocess checks (`ses_da353ad8effeBHvXygJZXtfJ5Y`) |
-| MVP-ENTRY | D4 | Development | MICHAEL: integrate the final Git identity and managed-path APIs |
+| MVP-ENTRY | D4 | Development | MICHAEL: workspace membership, root lockfile, integrated install and smokes (`ses_da340e004ffeQsvI8hiNPmkrVZ`) |
 | MVP-ENTRY | V1 | Independent verification | RAPHAEL: review CLI, installer and documentation candidate (`ses_da34dae3bffeeYnKN3GadxUSB9`) |
 | MVP-ENTRY | R1 | Remediation | MICHAEL: checkpoint reopen under restrictive umask, rejected legacy-state side effects and first-run guidance; protected V2 slot earmarked |
+| MVP-ENTRY | V2 | Independent verification reserve (R1) | RAPHAEL: verify the repaired CLI/README digest (`ses_da33f0bdaffeF37nb5rw9xPIlE`) |
+| MVP-ENTRY | V3 | Independent verification | RAPHAEL: full integrated candidate, source install and first-run gate (`ses_da33f0b99ffeubaDBhxv5pM9S9`) |
 
 The Linux source-install alpha gate is `validate` → `init` → `status` from installed binaries on an owner-provisioned detached linked worktree. A new private checkpoint must reopen in a separate process and match the OpenCode observer projection. Check legacy plan conversion without importing legacy runtime state; reject dirty worktrees and mismatched bindings. OpenCode discovery and raw MCP status are separate checks and require no model turn. This gate does not qualify unattended worker effects.
 
@@ -180,4 +182,22 @@ MVP-GIT V2 passed the repaired manifest independently (`ses_da3487230ffehnAbWgkk
 
 Planned remaining order: GIT V2 pass → local Git milestone commit → MVP-ENTRY D4 (workspace membership, root lockfile, integrated build and installed-binary smoke) → ENTRY V2 protected repair review of the CLI/README digest → ENTRY V3 general review of the exact integrated candidate → local ENTRY commit. No push.
 
+MVP-GIT milestone committed locally as `8b16e21` after the V2 pass: `Cargo.toml`, `Cargo.lock`, `crates/metatron-git/**` and this roadmap. No push.
+
+MVP-ENTRY D4 delivered by `ses_da340e004ffeQsvI8hiNPmkrVZ`: `crates/metatron-cli` is now the first workspace member, the root lock gained only its package stanza with no new external crate, and README plus both OpenCode references describe the shipped state instead of an integration target. Conductor re-checked the member list, the lock entry, the `rust-version = "1.89"` claim and `cargo build --locked --offline`. Worker evidence: 203 workspace tests, Clippy and rustfmt clean, both binaries installed from the locked offline path, and both conductor smokes passed with the installed CLI and live OpenCode 2.5.0 discovery. Unproven: the install commands without `--offline`.
+
+Final candidate manifest frozen at /tmp/opencode/metatron-mvp-entry-final.sha256 (ten files, `main.rs 03e9d9bb…`, `entry.rs 17f399ea…`, `README.md 41318788…`, `Cargo.lock 083c0a1c…`). ENTRY V2 (protected repair slot, `ses_da33f0bdaffeF37nb5rw9xPIlE`) and ENTRY V3 (general integrated gate, `ses_da33f0b99ffeubaDBhxv5pM9S9`) run read-only against that digest.
+
 Current ceilings after these dispositions: MVP-GIT development 3/4, remediation 1/2, independent verification 1/6; MVP-ENTRY development 4/4, remediation 1/2, independent verification 1/6. Each run keeps two protected verification slots.
+
+ENTRY V2 passed the repaired digest (`ses_da33f0bdaffeF37nb5rw9xPIlE`) with no Critical, High or Medium finding and no manifest drift. It reproduced independently: umask 0777/0200/0400/0700 refused with `invalid_umask` and an unchanged tree; umask 0000 and 0077 published both files at 0600 and a separate-process status returned revision 0; a legacy-only directory and a native state whose lock was removed were both refused without creating or recreating a lock; `output_failed` after publication still leaves a readable checkpoint and a retry reports `state_not_empty`, so the README procedure is accurate. The README Git-profile claims were matched line by line against `check_config`, the binding checks, the index-mode bound and the error mapping.
+
+Open follow-ups recorded by the reviewers, none blocking this milestone:
+- `metatron-mcp/src/control.rs` can still create a lock beside a legacy checkpoint when pointed at such a directory; the CLI now refuses, the observer path does not.
+- `remote.url` without a subsection is accepted by `check_config` while README documents only `remote.<name>.url`; documentation precision.
+- No dedicated suite test covers a native checkpoint whose lock was removed; the same gate branch is covered by the legacy test and was reproduced manually.
+- Unchanged from earlier: direct-child Git timeout, forced `core.filemode=true` on mounts without an exec bit, tree records absent from the public change list, POSIX ACLs and non-POSIX mode semantics, and install commands exercised only with `--offline`.
+
+ENTRY V3 passed the integrated candidate (`ses_da33f0b99ffeubaDBhxv5pM9S9`) with no Critical, High or Medium finding and no manifest drift. It installed both binaries from source into a fresh prefix, ran its own detached linked-worktree fixture through `validate`, `--emit-v2`, `init` and a separate-process `status` (revision 0, `ready: ["R1"]`, seven-argument observer command), drove both MCP protocol families from the emitted array (`status` only, six shared fields equal to the CLI, `pause` refused as `forbidden`, checkpoint bytes unchanged), and confirmed a conductor-principal control could mutate, so the refusal is authorization and not a broken path. Live OpenCode 2.5.0 discovery reported legacy, modern and auto connected with no model turn. It reproduced the workspace gates at a fresh target directory (203 tests), confirmed the lock gained only `metatron-cli` with no new external crate, exercised six independent negative fixtures, checked the adapter profiles against `/api/agent`, ran the documented Python helper commands and the installer smoke, and matched every documented error code and Git-profile claim to the code.
+
+Remaining Low follow-ups from V3: the observer path can still create `checkpoint.lock` beside a checkpoint-only directory (same as the `control.rs` note above); the `status` projection fields are not enumerated in the repo docs though the run calls them documented; the README package-contents tree omits `Cargo.toml`, `Cargo.lock` and `crates/`; and the declared floors (Rust 1.89, Python 3.9, non-Linux installers, plain `cargo install` without `--offline`) remain unexercised.

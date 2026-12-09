@@ -9,6 +9,7 @@ usage() {
   cat <<'USAGE'
 Usage: sh install.sh [--dry-run] [--replace] [--platforms LIST]
 
+Installs only the portable Metatron skill (no Rust binaries or native agents).
 By default installs globally for all supported Agent Skills hosts:
   codex,claude,opencode,gemini,cursor
 
@@ -29,6 +30,7 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 [ -f "$base/metatron/SKILL.md" ] || { echo 'Missing metatron/SKILL.md' >&2; exit 1; }
+[ -f "$base/LICENSE" ] || { echo 'Missing MIT notice: LICENSE' >&2; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo 'Python 3 required' >&2; exit 1; }
 for plan in "$base"/metatron/examples/*.json; do
   python3 "$base/metatron/scripts/metatron.py" validate "$plan" >/dev/null
@@ -75,6 +77,7 @@ for target do
   cleanup() { [ ! -d "$stage" ] || rm -rf -- "$stage"; }
   trap cleanup 0 HUP INT TERM
   cp -R -- "$base/metatron/." "$stage/"
+  cp -- "$base/LICENSE" "$stage/LICENSE"
   if [ -e "$target" ]; then
     mkdir -p -- "$backup_root"
     backup=$(mktemp -d "$backup_root/$(basename -- "$parent")-XXXXXXXX")
@@ -88,4 +91,4 @@ for target do
   trap - 0 HUP INT TERM
   echo "Installed: $target"
 done
-printf 'Metatron 3.0.0 installed. Start a new session in the target agent.\n'
+printf 'Metatron portable skill 3.0.0 installed. Start a new session in the target agent.\n'

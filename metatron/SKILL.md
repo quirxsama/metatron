@@ -4,7 +4,8 @@ description: >-
   METATRON 3.0 is a role-routed multi-agent orchestration system for software,
   research, product design, debugging, reverse engineering and independent QA.
   Coordinates six specialist Archangels, installed skills, dependency-aware plans,
-  bounded parallelism, isolated writes, evidence-based verification and recovery.
+  bounded parallelism, scoped assignments, evidence-based verification and recovery.
+license: MIT
 metadata:
   version: '3.0.0'
 ---
@@ -126,6 +127,13 @@ For Standard and Orchestra, build a dependency-aware task DAG. Read
 Use `scripts/metatron.py` to validate and schedule the plan when Python is available.
 If it is not available, follow the same rules manually and disclose that mechanical
 validation was unavailable. Do not create planning files for a one-line Lite task.
+
+The portable skill does not require Rust. If the operator has the integrated Linux
+Community alpha CLI, they may use its `metatron validate`, `init` and `status` commands
+for a new, separate run. The owner provisions a clean, detached, linked Git worktree
+and a separate, existing `0700` state directory before initialization. Import a legacy
+v3 plan only, never its runtime state. Do not infer worker execution, filesystem
+isolation or approval for model spend from CLI or MCP status.
 
 ## 6. Execute the orchestration loop
 

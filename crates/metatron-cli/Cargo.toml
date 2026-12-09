@@ -1,0 +1,21 @@
+[package]
+name = "metatron-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Local Metatron plan and Git-bound checkpoint entry point"
+
+[[bin]]
+name = "metatron"
+path = "src/main.rs"
+
+[dependencies]
+metatron-core = { path = "../metatron-core" }
+metatron-git = { path = "../metatron-git" }
+rustix = { version = "1", features = ["fs", "process"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

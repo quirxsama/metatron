@@ -7,6 +7,25 @@ For current OpenCode versions, project-local Markdown agents live under
 The package includes ready native profiles in `adapters/opencode/agents/`; see the
 adapter README and official documentation at https://opencode.ai/docs/agents.
 
+## Community alpha observer
+
+The Linux Community alpha CLI is an operator-led workflow, separate from the native
+profiles and Python helper. Its `status` JSON provides the local MCP observer's
+launch arguments as an array. Preserve the
+argument boundaries; do not evaluate the array as shell text.
+
+```text
+metatron-mcp <checkpoint-directory> observer <run-id> <backend> <worktree> <sha1|sha256>
+```
+
+Use the existing private checkpoint directory, not `checkpoint.json`. The trusted
+launcher verifies the run ID, backend, worktree and Git object format independently;
+do not obtain them from an RPC message or from the checkpoint itself. The observer
+only exposes `status`; it does not dispatch workers, grant write isolation or spend
+model budget. No OpenCode registration is performed by the portable installer. Do
+not add a config entry without verifying its local format for the installed host and
+obtaining the operator's approval.
+
 ## Backend selection
 
 Choose one backend per run:

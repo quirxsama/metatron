@@ -1,8 +1,98 @@
-# Metatron 3.0.0
+# Metatron
 
 **Metatron is a role-routed multi-agent orchestration skill.** It coordinates six specialist
 Archangels, installed skills, dependency-aware task plans, bounded parallel execution and
 independent verification. Metatron is the sole conductor; it is not a seventh worker.
+
+The [MIT-licensed](LICENSE) project has two entry points: the **Community alpha**
+Rust workspace (`4.0.0-alpha.1`, source install on Linux) and the **3.0.0 portable
+skill** with its Python helper. The portable install does not install or require the
+Rust binaries.
+
+## Community alpha: operator-led Linux workflow
+
+The `metatron-cli` crate ships in this workspace. The commands below install the CLI
+and the local MCP observer from the source checkout.
+
+From the source checkout root, using a Rust/Cargo toolchain meeting the workspace's
+declared Rust 1.89 floor and with Git installed:
+
+```sh
+cargo install --path crates/metatron-cli --locked
+cargo install --path crates/metatron-mcp --locked
+```
+
+Add `--offline` to each Cargo command if the locked dependencies are already cached.
+Make sure the installed binaries are on `PATH`. Neither command registers a host
+integration. Keep the root MIT `LICENSE` with redistributed copies of Metatron and
+retain applicable third-party notices if distributing built binaries.
+
+Before running the CLI, the repository owner must provision a **clean, detached,
+linked Git worktree** at the intended commit. Use the canonical paths of the
+original checkout and linked worktree as `SOURCE` and `WORKTREE`. Set `BASELINE`
+to the full commit ID selected when creating the linked worktree.
+Provision a separate, existing, owner-controlled `0700` directory outside the
+checkouts and their Git metadata as `PRIVATE_DIR` (for example, `mktemp -d` under
+a trusted directory).
+Use an unused `ID` and a plan file at `PLAN`. Start a new run only: legacy v3 JSON
+**plans** can be imported, but never point the Rust CLI at v3 **runtime state**
+or use that state to resume a run.
+
+### Supported host and Git profile
+
+The Community alpha CLI is Linux-only and invokes Git at the absolute path
+`/usr/bin/git`; Git must be installed there. Git runs with a cleared environment,
+`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, system-wide attributes
+disabled and network protocols denied, so global and system configuration do not
+apply.
+
+`SOURCE` and `WORKTREE` must be canonical absolute paths to checkouts of the same
+repository. `WORKTREE` must be a linked worktree with an absolute `.git` pointer,
+uniquely registered and detached at `BASELINE`. The Git-visible tree must be clean,
+including untracked and ignored files, and the index may contain only single-stage
+regular files and symlinks (modes `100644`, `100755`, `120000`) without special
+flags; submodule entries are rejected. SHA-1 and SHA-256 object formats are
+supported.
+
+Repository-local configuration must stay inside this allowlist:
+
+- `core.repositoryformatversion`, `core.filemode`, `core.bare`,
+  `core.logallrefupdates`, `core.symlinks`, `core.ignorecase`,
+  `core.excludesfile`
+- `extensions.objectformat`, `extensions.refstorage`
+- `user.name`, `user.email`
+- `remote.<name>.url`, `remote.<name>.pushurl`, `remote.<name>.fetch`
+- `branch.<name>.remote`, `branch.<name>.merge`
+
+Any other local key is rejected with `git_binding_rejected`, as is an identity
+mismatch or an unsupported pointer and registration; a dirty tree is rejected
+with `worktree_dirty`, and a checkpoint that does not match the supplied binding
+with `checkpoint_unavailable`.
+
+Run `init` with a umask that preserves owner read and write on new files, such as
+`0077`. A umask that would strip either bit makes `init` exit 1 with
+`invalid_umask` before it writes anything; both state files are published with
+mode `0600`.
+
+```sh
+metatron validate "$PLAN"
+# Optional: print the normalized v2 plan instead of only validating.
+metatron validate "$PLAN" --emit-v2
+metatron init "$PLAN" --source "$SOURCE" --baseline "$BASELINE" \
+  --repo "$WORKTREE" --state "$PRIVATE_DIR" --run-id "$ID"
+metatron status --source "$SOURCE" --baseline "$BASELINE" \
+  --repo "$WORKTREE" --state "$PRIVATE_DIR" --run-id "$ID"
+```
+
+Use `status` as the first inspection step. After any `init` error, including
+`output_failed`, run `status` before retrying `init`: a retry of a run whose
+checkpoint was already published reports `state_not_empty`, while `status` shows
+whether the run exists. Its `observerCommand` array starts
+with `metatron-mcp` and contains the separate arguments for the optional local
+observer. See the [observer launch contract](crates/metatron-mcp/README.md).
+The observer exposes read-only run status. The CLI and observer do not launch
+workers, enforce write scopes as a sandbox, or make model calls. The operator
+controls any host setup, worker execution and model spend separately.
 
 ## The Archangels
 
@@ -103,7 +193,18 @@ sh install.sh --replace
 
 Existing targets are never silently overwritten. `--replace` moves the previous skill into
 `~/.local/state/metatron/backups/` before installing. Set `METATRON_BACKUP_ROOT` to change
-the backup location. Each destination is validated before installation begins.
+the backup location. Each destination is validated before installation begins. Each
+installed skill directory includes a copy of the root MIT `LICENSE`.
+
+To check the installed version and notice without touching your normal skill directory:
+
+```sh
+test_home=$(mktemp -d)
+HOME="$test_home" XDG_CONFIG_HOME="$test_home/.config" sh install.sh --platforms opencode
+skill="$test_home/.config/opencode/skills/metatron"
+grep -x "  version: '3.0.0'" "$skill/SKILL.md"
+cmp LICENSE "$skill/LICENSE"
+```
 
 ### Native OpenCode subagents
 
@@ -158,7 +259,7 @@ write scope. Limits are ceilings, not targets:
 | Standard | 1–4 | 12 | Bounded feature/debug/design/audit |
 | Orchestra | 1–10 | 40 | Cross-domain feature, large redesign or migration |
 
-## Plan helper
+## Python plan helper (portable fallback)
 
 ```sh
 python3 metatron/scripts/metatron.py validate metatron/examples/feature.json
@@ -175,7 +276,8 @@ python3 metatron/scripts/metatron.py status /tmp/state.json
 The helper validates role/codename alignment, dependency cycles, task budgets, lexical path
 conflicts, state transitions and dispatch accounting. It does not launch agents, enforce
 filesystem permissions, detect all symlink aliases, measure cost/tokens or prove a worker's
-claims. Metatron must inspect actual artifacts and evidence.
+claims. Metatron must inspect actual artifacts and evidence. The helper's state files are
+for portable runs only; they are not inputs to the Community alpha CLI.
 
 ## Verification philosophy
 
