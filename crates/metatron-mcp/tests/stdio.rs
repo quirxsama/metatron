@@ -1,7 +1,7 @@
 use std::{
     env, fs,
     io::{BufRead, BufReader, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -25,26 +25,7 @@ struct Fixture(PathBuf);
 
 impl Fixture {
     fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        let path = loop {
-            let path = env::temp_dir().join(format!(
-                "metatron-mcp-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed),
-            ));
-            match builder.create(&path) {
-                Ok(()) => break path,
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(err) => panic!("test directory: {err}"),
-            }
-        };
-        let fixture = Self(path);
+        let fixture = Self(private_dir());
         let plan = ValidatedPlan::parse(
             r#"{
               "mode":"Standard","max_parallel":2,"max_dispatches":3,
@@ -74,19 +55,7 @@ impl Fixture {
     }
 
     fn binary(&self, principal: &str, backend: &str) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_metatron-mcp"));
-        cmd.arg(&self.0)
-            .args([
-                principal,
-                "private-run",
-                backend,
-                "private-worktree",
-                "sha1",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        cmd
+        launch(&self.0, principal, backend)
     }
 
     fn spawn(&self, principal: &str) -> Child {
@@ -118,6 +87,59 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+/// An empty private directory for refusals that must leave no trace.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        Self(private_dir())
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn private_dir() -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    loop {
+        let path = env::temp_dir().join(format!(
+            "metatron-mcp-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        match builder.create(&path) {
+            Ok(()) => return path,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => panic!("test directory: {err}"),
+        }
+    }
+}
+
+fn launch(directory: &Path, principal: &str, backend: &str) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_metatron-mcp"));
+    cmd.arg(directory)
+        .args([
+            principal,
+            "private-run",
+            backend,
+            "private-worktree",
+            "sha1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
 }
 
 fn context() -> RunContext {
@@ -409,6 +431,27 @@ fn valid_client_metadata_and_opaque_extensions_work_on_both_families() {
         f.exchange("observer", format!("{modern}\n").as_bytes())[0]["result"]["tools"][0]["name"],
         "status"
     );
+}
+
+#[test]
+fn launch_refuses_checkpoint_without_native_lock_and_creates_none() {
+    let f = Fixture::new();
+    let checkpoint = f.checkpoint();
+    let dir = Scratch::new();
+    let path = dir.0.join("checkpoint.json");
+    fs::write(&path, &checkpoint).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let output = launch(&dir.0, "observer", "private-backend")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(!dir.0.join("checkpoint.lock").exists());
+    assert_eq!(fs::read(&path).unwrap(), checkpoint);
 }
 
 #[test]

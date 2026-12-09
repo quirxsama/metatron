@@ -91,11 +91,10 @@ Order: exact-commit P2B verification (RAPHAEL) → local MCP implementation
 through scoped remediation and fresh verification. P1P and P1SRP remain queued.
 Historical dispatches above are not charged to this run.
 
-Freeze three non-transferable ceilings at launch: development **4**, remediation
-**2**, independent verification **6** (total **12**, including retries). Keep two
-verification slots exclusively for remediation follow-ups; general reviews can
-use at most four. These are dispatch counts, separate from provider spend and
-concurrency limits.
+Freeze a base allocation at launch: development **4**, remediation **2**, independent verification **6** (total **12**, including retries). Two verification slots stay reserved for remediation follow-ups; general reviews can use at most four. These are dispatch counts, separate from provider spend and concurrency limits. The base is a floor for planning, not a hard stop on finishing verified work:
+
+- The conductor may extend any class with an explicit `budget_grant` ledger row: amount, class, reason, the bounded remaining work it covers, and the reviewer capacity that matches it. Verification grants must preserve the protected reserve and are never used to skip a review. Grants are recorded before the dispatch they fund, reference the checkpoint revision, and are replayed with the ledger; a silent ceiling edit is a policy violation.
+- A grant is admissible when the unfinished work is evidenced by a recorded finding, a failed review or a named release gate, and the requested amount is the smallest that closes it. Speculative or open-ended grants are refused. Grants never refund a started dispatch and never relax independence, digest pinning or fail-closed gates.
 
 - The conductor assigns the class from the approved task or a recorded
   security/correctness finding; workers and MCP callers cannot classify or
@@ -201,3 +200,94 @@ Open follow-ups recorded by the reviewers, none blocking this milestone:
 ENTRY V3 passed the integrated candidate (`ses_da33f0b99ffeubaDBhxv5pM9S9`) with no Critical, High or Medium finding and no manifest drift. It installed both binaries from source into a fresh prefix, ran its own detached linked-worktree fixture through `validate`, `--emit-v2`, `init` and a separate-process `status` (revision 0, `ready: ["R1"]`, seven-argument observer command), drove both MCP protocol families from the emitted array (`status` only, six shared fields equal to the CLI, `pause` refused as `forbidden`, checkpoint bytes unchanged), and confirmed a conductor-principal control could mutate, so the refusal is authorization and not a broken path. Live OpenCode 2.5.0 discovery reported legacy, modern and auto connected with no model turn. It reproduced the workspace gates at a fresh target directory (203 tests), confirmed the lock gained only `metatron-cli` with no new external crate, exercised six independent negative fixtures, checked the adapter profiles against `/api/agent`, ran the documented Python helper commands and the installer smoke, and matched every documented error code and Git-profile claim to the code.
 
 Remaining Low follow-ups from V3: the observer path can still create `checkpoint.lock` beside a checkpoint-only directory (same as the `control.rs` note above); the `status` projection fields are not enumerated in the repo docs though the run calls them documented; the README package-contents tree omits `Cargo.toml`, `Cargo.lock` and `crates/`; and the declared floors (Rust 1.89, Python 3.9, non-Linux installers, plain `cargo install` without `--offline`) remain unexercised.
+
+## Release run: Community 4.0 and Pro MVP
+
+Owner directive (2026-12-10): do not stop until MVP 4.0 ships for Community and
+Pro; the conductor may raise dispatch capacity and must also improve the budget
+system itself. Base ceilings for this run: development **4**, remediation **2**,
+independent verification **6**. The first grants under the policy above:
+
+| Grant | Class | Amount | Reason |
+|---|---|---|---|
+| G1 | Development | +6 (→10) | Release-candidate work: Low-finding closure, artifacts, demo and edition split, each a named gate |
+| G2 | Remediation | +4 (→6) | Six protected review slots imply capacity to repair what those reviews confirm |
+| G3 | Independent verification | +8 (→14) | Six protected remediation slots plus bounded release gates (Community RC, Pro RC, install, demo) |
+
+Release gates for this run, in order:
+
+1. Close V3 Low findings: observer refuses a checkpoint-only directory without
+   creating a lock; `status` projection documented; README package tree accurate;
+   unexercised floors stated or exercised.
+2. Release artifacts: version decision, `CHANGELOG` entry, checksums and license
+   notice for the shipped tree, and a clean-path install check that does not
+   depend on the local registry cache.
+3. Genuine first-run demo from the released artifacts, recorded as text evidence.
+4. Community and Pro split: Community stays MIT and unconstrained; Pro is a
+   separate private source tree. Repository creation, publishing and any push
+   require the owner's explicit approval, which the owner gives per target.
+5. Independent verification of the release candidate; local commit and tag after
+   a pass.
+
+Budget grants never bypass these gates. Any change to a reviewed digest
+invalidates the review it was pinned to.
+
+## Pro MVP decision (RAZIEL D1, `ses_da3308f78ffedwZD59vUQfmLMA`)
+
+Pro 4.0 is a local project ledger, not a scheduler fork: **cost/token budget
+accounting** and **persistent project memory** over the journal the Community
+binaries already write. Adaptive routing, Lightning/Turbo/Extreme with Michael
+Swarm, a Mission Control server and agent-facing memory tools are explicitly
+deferred; the five-target matrix is a target, not an MVP promise. Each of the
+four deferred targets needs a live host, paid model turns or a third product
+surface, so none can be demonstrated under the offline MVP rule.
+
+Accepted consequences, with the reversal cost stated in the decision record:
+
+1. The narrowing gate lives in `metatron-core`, not in the private tree, so the
+   shared conductor cannot bypass a Pro ceiling. Journal `CHECKPOINT_VERSION`
+   goes 1 → 2 with a distinct `checkpoint_version_unsupported` refusal; the new
+   `EventKind::Budget` family is a strict, closed event kind, never an ignorable
+   extension envelope.
+2. `metatron-core` gains read-only journal accessors and `replay_readonly`, so
+   Pro reads an archived run without binding a live checkout or forking
+   lifecycle semantics.
+3. `metatron-cli` is extracted into a library with `main.rs` as a thin wrapper.
+   Community behaviour and the error-code contract stay identical; Pro adds
+   subcommands over the same dispatcher.
+4. The private tree consumes Community through a pinned public tag (published
+   crate deferred to the 4.1 planning gate), never a path dependency, vendored
+   fork or patch series. Pro ships the Community binaries as verified vendored
+   artefacts instead of rebuilding them, and Pro's pinned commit must equal the
+   commit recorded in that provenance.
+5. Pro crates are `LicenseRef-Metatron-Pro` with retained MIT `LICENSE-MIT` and
+   a `NOTICE` naming the upstream commit; `rusqlite` (bundled SQLite + FTS5) is
+   a Pro-only dependency and never enters the Community graph.
+6. The SQLite database is a rebuildable projection; the journal is
+   authoritative; only `note` is non-derivable and it ships with export and
+   forget in the MVP.
+
+Stated limits: the ledger is owner-writable, so the budget bounds agents and not
+the operator; every cost figure is operator-declared and must be reported as
+recorded, estimated or unknown, never as a single "spend"; Pro inherits the
+Linux `/usr/bin/git` requirement.
+
+Order: Community 4.0 alpha tag → shared core extensions (journal v2, budget
+events, accessors, CLI library) → Pro budget and memory slices → Pro packaging
+and an independent edition/licence/capacity audit.
+
+Release candidate `4.0.0-alpha.1` passed independent verification
+(`ses_da32c3e24ffeLAlvsXCirIw612`) with the six-file digest stable before and
+after, no Critical, High or Medium defect, and 204 workspace tests reproduced at
+HEAD `ebf3941`. It rebuilt the lone-checkpoint refusal through the real CLI path
+rather than the candidate test: observer exit 2 with no lock file and unchanged
+bytes, CLI `checkpoint_unavailable`, native state still opening. It confirmed the
+seven-field status table against live output, the `remote.*` allowlist entries,
+every CHANGELOG claim, and the archive, checksum, dirty-tree, argument and
+no-network behaviour of `scripts/release.sh` in a clean clone. Six Low items were
+returned: three wrong observables in `docs/RELEASE.md` (dirty refusal exit 1 not
+2, `validate` prints `{"valid":true}`, clippy writes a status line to stderr),
+subsection-less `branch.remote`/`branch.merge` accepted but undocumented, a
+`--output ./dist` false dirty refusal on a second run, and `.gitignore` missing
+from the README package tree. It also confirmed the tag must be taken from the
+commit that contains all candidate files, never from `ebf3941`.

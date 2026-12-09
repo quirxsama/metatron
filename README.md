@@ -62,10 +62,12 @@ Repository-local configuration must stay inside this allowlist:
 - `extensions.objectformat`, `extensions.refstorage`
 - `user.name`, `user.email`
 - `remote.<name>.url`, `remote.<name>.pushurl`, `remote.<name>.fetch`
+- `remote.url`, `remote.pushurl`, `remote.fetch` (an entry without a subsection)
 - `branch.<name>.remote`, `branch.<name>.merge`
+- `branch.remote`, `branch.merge` (an entry without a subsection)
 
-Any other local key is rejected with `git_binding_rejected`, as is an identity
-mismatch or an unsupported pointer and registration; a dirty tree is rejected
+A local key outside this allowlist is rejected with `git_binding_rejected`, as is an
+identity mismatch or an unsupported pointer and registration; a dirty tree is rejected
 with `worktree_dirty`, and a checkpoint that does not match the supplied binding
 with `checkpoint_unavailable`.
 
@@ -90,6 +92,19 @@ checkpoint was already published reports `state_not_empty`, while `status` shows
 whether the run exists. Its `observerCommand` array starts
 with `metatron-mcp` and contains the separate arguments for the optional local
 observer. See the [observer launch contract](crates/metatron-mcp/README.md).
+
+`status` prints one JSON object with exactly these fields:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `revision` | integer | Revision of the checkpoint that was read. |
+| `state` | string | Run state: `running`, `paused` or `cancelled`. |
+| `dispatches` | integer | Dispatches consumed against the run's dispatch budget. |
+| `occupiedSlots` | integer | Open attempts currently occupying a concurrency slot. |
+| `unreconciledAttempts` | integer | Attempts still awaiting reconciliation after a reopen. |
+| `ready` | array of strings | Task IDs dispatchable now; empty when dispatch is closed. |
+| `observerCommand` | array of strings | The `metatron-mcp` argv that launches the read-only observer. |
+
 The observer exposes read-only run status. The CLI and observer do not launch
 workers, enforce write scopes as a sandbox, or make model calls. The operator
 controls any host setup, worker execution and model spend separately.
@@ -225,10 +240,29 @@ merge template; do not replace your complete OpenCode configuration with it.
 
 ```text
 .
+├── .gitignore
 ├── README.md
 ├── CHANGELOG.md
 ├── LICENSE
 ├── install.sh
+├── Cargo.toml                  # Workspace manifest
+├── Cargo.lock                  # Locked dependency graph
+├── ARCHITECTURE.md             # Contracts, invariants and trust boundaries
+├── ACCEPTANCE_CRITERIA.md      # Release acceptance gates
+├── BENCHMARK_PLAN.md           # Deterministic baseline measurement plan
+├── CURRENT_STATE.md            # Baseline audit and verified current state
+├── FEATURE_MATRIX.md           # 4.0 edition targets, not availability
+├── MIGRATION_PLAN.md           # 3.0 to 4.0 migration rules
+├── ROADMAP.md                  # Dispatch ledger and release gates
+├── THREAT_MODEL.md             # Threat model and refusal boundaries
+├── crates/
+│   ├── metatron-cli/           # Operator CLI: validate, init, status
+│   ├── metatron-core/          # Plan, lifecycle, runtime and checkpoint store
+│   ├── metatron-git/           # Read-only linked-worktree binding
+│   ├── metatron-host-opencode/ # OpenCode host adapter
+│   └── metatron-mcp/           # Local stdio observer and conductor
+├── docs/                       # Design notes, adapter probes and release checklist
+├── scripts/release.sh          # Source archive and checksum builder
 ├── adapters/opencode/          # Native OpenCode subagents + permission template
 ├── metatron/
 │   ├── SKILL.md                # Portable entry point
@@ -237,7 +271,8 @@ merge template; do not replace your complete OpenCode configuration with it.
 │   ├── scripts/metatron.py     # Standard-library DAG/state helper
 │   ├── schemas/plan.schema.json
 │   └── examples/               # Feature, redesign and debug plans
-└── tests/
+├── benchmarks/                 # v3 baseline benchmark helper
+└── tests/                      # Portable-skill and plan-schema tests
 ```
 
 ## Usage

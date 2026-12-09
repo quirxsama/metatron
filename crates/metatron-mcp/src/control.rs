@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{fs, path::Path};
 
 use metatron_core::{
     lifecycle::{ObjectFormat, RunContext},
@@ -35,6 +35,16 @@ impl Control {
         context: RunContext,
         format: ObjectFormat,
     ) -> Result<Self, RuntimeError> {
+        // A native run publishes both files. Without the native lock, the
+        // directory holds a legacy or foreign checkpoint; reject it untouched
+        // rather than letting the store create a lock beside it.
+        for name in ["checkpoint.json", "checkpoint.lock"] {
+            if !fs::symlink_metadata(directory.join(name)).is_ok_and(|meta| meta.is_file()) {
+                return Err(RuntimeError::Store(StoreError::InvalidPath(
+                    directory.into(),
+                )));
+            }
+        }
         let runtime = Runtime::open(CheckpointStore::new(directory)?, context, format);
         runtime.snapshot()?;
         Ok(Self {
