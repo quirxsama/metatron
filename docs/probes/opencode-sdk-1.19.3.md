@@ -180,6 +180,52 @@ Server started locally on 127.0.0.1 with `--port 4777`, temporary project direct
 | Wait | `POST /api/experimental/session/{id}/wait` returns 204 immediately when idle. | 204 |
 | Discovery scope | `/api/model`, `/api/provider`, `/api/agent` ignore a `directory` query parameter and report the server root location (`/api/location` returns the server's own directory and project). Model and agent discovery is per server, not per session. | echoed `location.directory` |
 
-**Adapter consequences.** Target the v2 HTTP surface directly rather than the generated v1 client; treat `/api/session/{id}/event` as nonexistent; use the experimental durable log for resumable observation and the volatile `/api/event` only for opportunistic liveness; launch `opencode serve` with a Metatron-generated `OPENCODE_SERVER_PASSWORD`; do not assume the SDK's `204 void` interrupt shape or its model-discovery scoping. Because the durable log is labelled experimental, the adapter must isolate it behind one interface with a version check.
+**Adapter consequences.** Target the v2 HTTP surface directly rather than the generated v1 client; treat `/api/session/{id}/event` as nonexistent; launch `opencode serve` with a Metatron-generated `OPENCODE_SERVER_PASSWORD`; do not assume the SDK's `204 void` interrupt shape or its model-discovery scoping. The experimental durable log was the intended resumable observer, but §6 shows it does not replay stored events, so it cannot carry recovery.
 
-**Still unproven (needs one model turn):** whether `interrupt` during a turn guarantees `session.idle` or `MessageAbortedError`; whether an all-`allow` permission ruleset suppresses `permission.v2.asked`; per-prompt model override in v2; cost update granularity mid-turn; global-vs-log event parity; CLI↔SDK schema drift beyond the four points already found.
+**Still unproven after the offline probe:** everything in §6's "still open" row.
+
+## 6. Live probe results — one model turn, `opencode-go/deepseek-v4.1-flash`
+
+Second run: `opencode serve` v2.5.0 on 127.0.0.1:4779 from `/tmp/opencode/p2a-probe2`, with the auto-generated `server password` read from the launch log. Four probe sessions in a temporary work directory, deleted afterwards (DELETE → 204), server stopped. Model `deepseek-v4.1-flash` on provider `opencode-go` was chosen from `/api/model` and used for every turn. Total spend for the run: three short turns plus two interrupted turns.
+
+Server behaviour discovered while launching:
+
+- `opencode serve` prints `server password <token>` on stdout when `OPENCODE_SERVER_PASSWORD` is unset. A supervisor can either read that line or set the variable; there is no unauthenticated mode.
+- `Session.ID` is validated: an id that does not start with `ses` fails with `{"_tag":"InvalidRequestError","kind":"Payload","message":"Expected a string starting with \"ses\""}`. A deterministic attempt id must therefore be formatted as `ses_<derived>`.
+- Bootstrap info: `GET /api/info` → `{"version":"2.5.0","pid":…,"capabilities":{"persistentPty":true}}`.
+
+### Resolved questions
+
+| Question | Result | Evidence |
+|---|---|---|
+| Interrupt terminal guarantee (row 3) | **Yes, but not as `session.idle`.** `POST /api/session/{id}/interrupt` during a turn returns `200 {"interrupted": true}`. The turn ends with `session.step.failed` followed by `session.execution.interrupted {"reason":"user"}`, the session's `outcome` becomes `"interrupted"`, `time.idle` is set, and `GET /api/session/{id}/message` contains an item `{"type":"idle","outcome":"interrupted"}`. `session.execution.succeeded` is not emitted. | interrupt at +6 s; events and message list |
+| Interrupt on an idle session | `200 {"interrupted": false}`, no events. The boolean distinguishes "nothing to stop" from "stopped". | ack body |
+| Permission suppression (row 8) | **Confirmed.** A session created with `permissions:[{"action":"*","resource":"*","effect":"allow"}]` ran a real `shell` tool call with **no** `permission.asked` / `permission.v2.asked` event: `session.tool.input.started → session.tool.called → shell.created → shell.exited → session.tool.success`. Unattended workers are viable with an explicit allow ruleset; the ruleset is session-scoped and inherited by children. | one bash tool turn |
+| Per-prompt model override (row 7) | **Absent.** `POST /api/session/{id}/prompt` has `additionalProperties:false` and no `model` field. Model is fixed per session at create (`model: Model.Ref`) or changed with `POST /api/session/{id}/model {"model": Model.Ref}` ("Switch session model"). Routing therefore sets the model at session creation/switch time, not per prompt. | OpenAPI schema |
+| Cost and token accounting (row 9) | Tokens are real and granular: `session.step.ended` carries `tokens{input,output,reasoning,cache{read,write}}` and `cost`; `session.usage.updated` carries the cumulative session totals. But `cost` was **0 for a paid model on `opencode-go`**, so `cost` is not a trustworthy actual-spend signal on this provider. | step/usage events, `cost: 0` |
+| Global event stream (row 5) | `/api/event` is the stream that actually works: 30+ events per turn including `session.execution.{started,succeeded,interrupted}`, `session.step.{started,first-token,streamed,ended,failed}`, `session.text.*`, `session.reasoning.*`, `session.tool.*`, `shell.created/exited`, `session.usage.updated`, `session.inbox.*`. Events are not isolated per session and must be filtered by `data.sessionID`. | two captured turns |
+| Durable log replay (row 2) | **The documented replay does not work.** Across all probe calls, `GET /api/experimental/session/{id}/log?after=<seq>&follow=false` returned only `{"type":"log.synced","aggregateID":…,"seq":N}` — never stored events — even with `after=0`, `after=5`, and with `follow=true` during an active turn. `seq` did advance (11 → 21 → 51), so records exist; the replay path does not serve them. The log cannot be the recovery source. | repeated calls |
+
+### Additional observations
+
+- `GET /api/session/{id}` returns `{"data": SessionV2Info}` with `model`, `cost`, `tokens`, `outcome`, `time.{created,updated,busy,idle}` and `projectID`.
+- `GET /api/session/{id}/message?limit=N` returns `{"data":[…]}` and is the reliable post-hoc record: assistant items carry `agent`, `model`, per-part `content`, and timestamps `firstToken`/`streamed`/`completed`.
+- Event duplication was observed once: two `session.inbox.enqueued`, `execution.started`, `step.started` and `first-token` pairs for one prompt. Cause not established; the adapter must treat `/api/event` as **at-least-once** and deduplicate by `event.id`.
+- Every event carries `durable:{aggregateID, seq, version}` even when delivered over the volatile stream, so sequence numbers are available as ordering hints without trusting replay.
+- `delivery:"steer"` is the default for a prompt sent to a busy session; `resume:false` queues without starting.
+
+### Adapter contract consequences
+
+1. **Terminal states:** map `session.execution.succeeded`, `session.execution.failed`, `session.execution.interrupted` to the three outcomes. Never wait for `session.idle`; it does not exist in this version's event set.
+2. **Recovery:** do not promise resumable event replay. Reconcile from `GET /api/session/{id}` (`outcome`, `time.idle`) plus the message list, which is what the host itself treats as truth. The probe finding must be re-checked before any adapter claims durability.
+3. **Cancellation:** interrupt ack is `{"interrupted": bool}`; a `false` result means the attempt was already idle and the adapter should reconcile rather than assume the stop succeeded.
+4. **Model routing:** one model per session; MIR presets must be applied at session creation or by an explicit switch. A switch mid-run is a conductor-level decision that needs the approval rule from the routing design.
+5. **Cost:** treat reported `cost` as advisory/unknown on providers that report 0. Token counts are usable; dollar figures are not, until a provider is probed individually.
+6. **Permissions:** an explicit all-`allow` session ruleset suppresses prompts, but the adapter must still install a ruleset deliberately — the default agent ruleset contains `ask` entries for `*.env` and similar.
+
+### Still open
+
+- Whether `session.execution.failed` (the non-interrupt failure path) can be induced deterministically without a broken provider; no failure was produced naturally.
+- Whether event duplication is per-subscriber, per-location or a genuine double emit; needs a second concurrent subscriber.
+- Whether the SDK's generated `events()` helper reads `/api/event` or the broken log path, and whether the 1.19.3 typed surface matches the CLI beyond the fields exercised here.
+- Worktree/`worktree.*` events and `filesystem.changed` were not exercised; they belong to P2B.
