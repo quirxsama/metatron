@@ -151,6 +151,17 @@ impl OpenCodeHost {
         })
     }
 
+    /// Delete a session (`DELETE /api/session/{id}`).
+    ///
+    /// The probe observed `204 No Content` on success. A `404` is reported as
+    /// [`HostError::Status`] with status 404 and is deliberately **not** treated
+    /// as success: "already gone" and "never existed" are indistinguishable, so
+    /// an operator who expected to delete something must see that expectation
+    /// was not met. Callers that want idempotence decide it themselves.
+    pub fn delete_session(&self, session: &SessionId) -> Result<(), HostError> {
+        self.transport.delete(&session_path(session))
+    }
+
     /// The host's own view of the session. This is the reconciliation source:
     /// `outcome`, token totals, advisory cost and the clock. Use
     /// [`SessionState::terminal_outcome`] rather than reading `outcome`
@@ -788,6 +799,28 @@ mod tests {
             ),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn delete_session_reports_absence_as_a_status_error() {
+        let server = FakeServer::start(vec![
+            info_reply(),
+            Reply::no_content(),
+            Reply::status(404, r#"{"_tag":"SessionNotFoundError"}"#),
+        ]);
+        let host = host(&server);
+        host.delete_session(&session()).unwrap();
+
+        let request = server.request(1);
+        assert_eq!(request.method(), "DELETE");
+        assert_eq!(request.path(), format!("/api/session/{}", session()));
+
+        let error = host.delete_session(&session()).unwrap_err();
+        assert!(
+            matches!(&error, HostError::Status { status: 404 }),
+            "{error:?}"
+        );
+        assert!(!error.to_string().contains("SessionNotFoundError"));
     }
 
     #[test]

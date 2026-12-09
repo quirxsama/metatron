@@ -131,6 +131,7 @@ pub struct EventStream<R> {
     reader: BufReader<R>,
     session: SessionId,
     seen: SeenIds,
+    duplicates: u64,
     failed: bool,
     finished: bool,
 }
@@ -141,6 +142,7 @@ impl<R: Read> EventStream<R> {
             reader: BufReader::new(reader),
             session,
             seen: SeenIds::default(),
+            duplicates: 0,
             failed: false,
             finished: false,
         }
@@ -148,6 +150,13 @@ impl<R: Read> EventStream<R> {
 
     pub fn session(&self) -> &SessionId {
         &self.session
+    }
+
+    /// How many delivered frames were dropped as duplicates since the stream
+    /// started. Best-effort: the dedupe window is bounded (see
+    /// [`DEDUPE_WINDOW`]), so a far-apart duplicate is not counted here.
+    pub fn duplicates_suppressed(&self) -> u64 {
+        self.duplicates
     }
 
     /// Read one SSE block and return its data payload, or `None` at end of
@@ -224,6 +233,7 @@ impl<R: Read> Iterator for EventStream<R> {
                     if self.seen.insert(&event.id) {
                         return Some(Ok(event));
                     }
+                    self.duplicates = self.duplicates.saturating_add(1);
                 }
                 Ok(None) => {}
                 Err(err) => {
@@ -458,15 +468,18 @@ mod tests {
     fn duplicate_ids_collapse_and_the_first_delivery_wins() {
         let mut duplicate = event("evt_dup", "session.execution.succeeded", 7);
         duplicate["type"] = json!("session.execution.failed");
-        let events = collect(stream(&[
+        let mut stream = stream(&[
             event("evt_dup", "session.execution.succeeded", 7),
             event("evt_other", "session.execution.succeeded", 8),
             duplicate,
             event("evt_third", "session.execution.succeeded", 9),
-        ]));
-        let ids: Vec<_> = events.iter().map(|event| event.id.as_str()).collect();
+        ]);
+        let mut ids = Vec::new();
+        for item in stream.by_ref() {
+            ids.push(item.expect("event").id);
+        }
         assert_eq!(ids, ["evt_dup", "evt_other", "evt_third"]);
-        assert_eq!(events[0].kind, EventKind::ExecutionSucceeded);
+        assert_eq!(stream.duplicates_suppressed(), 1);
     }
 
     #[test]

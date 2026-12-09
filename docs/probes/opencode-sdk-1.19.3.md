@@ -229,3 +229,23 @@ Server behaviour discovered while launching:
 - Whether event duplication is per-subscriber, per-location or a genuine double emit; needs a second concurrent subscriber.
 - Whether the SDK's generated `events()` helper reads `/api/event` or the broken log path, and whether the 1.19.3 typed surface matches the CLI beyond the fields exercised here.
 - Worktree/`worktree.*` events and `filesystem.changed` were not exercised; they belong to P2B.
+
+## 7. Adapter round trip — `crates/metatron-host-opencode`, one model turn
+
+`examples/live_smoke.rs` drove the reviewed adapter against `opencode serve` v2.5.0 on `127.0.0.1:4779` with HTTP Basic auth, one approval-granted turn on `opencode-go/deepseek-v4.1-flash`, and a session located in a scratch directory rather than this repository. Raw stdout:
+
+```
+info: {"capabilities":["persistentPty"],"hostname":"Quirxy","pid":812649,"version":"2.5.0"}
+{"advisory_cost":0.0,"confirmed_idle":true,"deleted":true,"duplicates":0,"events":15,"outcome":"succeeded","requires_sse_content_type":true,"session_id":"ses_cb788feb7dc702fa761816d34f7096a4","terminal_kind":"session.execution.succeeded","tokens":{"cache_read":640,"cache_write":0,"input":28509,"output":11,"reasoning":0}}
+delete: ok
+```
+
+Confirmations this closes beyond the raw HTTP probe:
+
+- The full path `connect → create → set_model → prompt → /api/event → terminal → delete` works through the client, not only through hand-written requests. `POST /api/session/{id}/model` accepted a same-value switch and answered with a shape the client could parse; that endpoint had no pinned response before this run.
+- `Content-Type` enforcement did not reject a real host stream: the 15 events arrived over `text/event-stream`, so the M2 fix is compatible with the host rather than merely strict.
+- Session-scoped idempotent creation returned the requested id and directory, so the post-create echo check (M6) passes against the real host.
+- At-least-once delivery produced zero duplicates in one short turn; the dedupe path remains exercised only by synthetic frames.
+- Tokens are real and granular; `cost` is `0.0` on a paid provider again, confirming spend must stay advisory.
+
+Still unproven after this run: live interrupt through the client, recovery of an interrupted or lost session, host behaviour for `time.idle` during a busy turn, and duplicate distance under a concurrent second subscriber. None of these were frozen as verified by this turn.

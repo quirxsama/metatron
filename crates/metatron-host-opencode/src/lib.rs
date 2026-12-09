@@ -42,6 +42,25 @@
 //! SSE event. Memory held by the duplicate filter is capped by
 //! [`DEDUPE_WINDOW`].
 
+//! # Live smoke example
+//!
+//! `examples/live_smoke.rs` drives one real turn against a running host. It
+//! **spends a small amount of real model usage** on the configured provider; it
+//! creates one session, sends one prompt and always deletes the session again.
+//!
+//! ```text
+//! OPENCODE_SERVER_PASSWORD=... \
+//!   cargo run --offline --example live_smoke -p metatron-host-opencode
+//! ```
+//!
+//! `OPENCODE_SERVER_PASSWORD` is required (the launch log's
+//! `server password <token>` line, or the value you set at launch). Optional:
+//! `OPENCODE_URL` (default `http://127.0.0.1:4779`), `METATRON_SMOKE_TAG`,
+//! `METATRON_SMOKE_MODEL` (`providerID/id`) and `METATRON_SMOKE_PROMPT`.
+//! It prints one `info:` line, one compact JSON summary and `delete: ok|failed`,
+//! and exits `0` only when a terminal outcome was observed and the session was
+//! deleted.
+
 #![forbid(unsafe_code)]
 
 mod auth;

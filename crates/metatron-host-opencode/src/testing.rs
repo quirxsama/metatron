@@ -93,6 +93,11 @@ impl Reply {
         Self::new(200, "text/event-stream", body.as_bytes().to_vec(), None)
     }
 
+    /// `204 No Content`: no body, no `Content-Length`.
+    pub(crate) fn no_content() -> Self {
+        Self::new(204, "application/json", Vec::new(), None)
+    }
+
     /// Claim a different `Content-Length` than the bytes actually written.
     pub(crate) fn declared_length(mut self, length: usize) -> Self {
         self.length = Some(length);
@@ -208,6 +213,7 @@ fn write_reply(stream: &mut TcpStream, reply: &Reply) {
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",

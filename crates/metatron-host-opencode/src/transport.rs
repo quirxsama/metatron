@@ -113,6 +113,19 @@ impl Transport {
         finish(response)
     }
 
+    pub(crate) fn delete(&self, path: &str) -> Result<(), HostError> {
+        let mut response = self
+            .agent
+            .delete(self.url(path))
+            .header("Authorization", self.authorization.as_str())
+            .call()
+            .map_err(transport)?;
+        check_status(&mut response)?;
+        // A 2xx is accepted for what it is; the probe observed `204 No Content`.
+        // The body, if any, is not read: delete has nothing to return.
+        Ok(())
+    }
+
     /// Open the SSE stream.
     ///
     /// The reader is `Send` so the caller can drive it on its own thread; it has
