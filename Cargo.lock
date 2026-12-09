@@ -162,6 +162,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "metatron-git"
+version = "4.0.0-alpha.1"
+dependencies = [
+ "metatron-core",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "metatron-host-opencode"
 version = "4.0.0-alpha.1"
 dependencies = [

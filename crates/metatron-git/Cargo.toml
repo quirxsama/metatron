@@ -1,0 +1,15 @@
+[package]
+name = "metatron-git"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Read-only inspection of owner-provisioned Git worktrees"
+
+[dependencies]
+metatron-core = { path = "../metatron-core" }
+sha2 = "0.11.2"
+
+[dev-dependencies]
+tempfile.workspace = true

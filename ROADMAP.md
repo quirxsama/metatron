@@ -22,7 +22,7 @@ Mode: Orchestra, ceilings 10 concurrent workers and 40 dispatches; retries are d
 | P2D | P0 | RAZIEL | Read-only host contract design from Phase 0 findings | Delivered; [contract](ARCHITECTURE.md#host-adapter-and-recovery), no live host probe |
 | P2A | P1R, P2D | MICHAEL | Official OpenCode SDK/API capability probe and native adapter; real Linux checks plus independently labeled mocks | Linux: 68 adapter tests, Clippy, rustdoc; live round trip passed. Live interrupt and recovery unproven |
 | P2B-D | P1B, P1H | RAZIEL | Design the local Git trust boundary and fixture coverage without mutating projects | Delivered; [contract](ARCHITECTURE.md#local-git-inspection), no fixtures run |
-| P2B | P1R, P2B-D | MICHAEL | Project binding, Git worktree isolation/inspection, scope checks and recovery; dirty worktree and symlink cases | Core slice committed at `583be0f`; exact-commit review pending; real Git consumer still open |
+| P2B | P1R, P2B-D | MICHAEL | Project binding, Git worktree isolation/inspection, scope checks and recovery; dirty worktree and symlink cases | Core slice independently verified at `583be0f`; real Git consumer in progress |
 | P2C-D | P1B, P2D | RAZIEL | Specify stdio negotiation and channel-bound authorization before coding | Delivered; [contract](ARCHITECTURE.md#local-mcp), no host probe |
 | P2C | P1R, P2C-D | MICHAEL | Local MCP, tool authorization and protocol tests; mutation cannot fake host observations | Delivered: independently verified; live OpenCode 2.5.0 observer discovery in both protocol families |
 | P3A | P2A, P2B | MICHAEL | Portable v4 skill, profile and specialist contracts, named activation, manual model configuration and migration/install path | Pending |
@@ -132,3 +132,52 @@ D1 added `crates/metatron-mcp`. Against the built binary, an isolated OpenCode 2
 V2 blocked candidate manifest `33e18a7dfa963d218ba3cf5fd1f05a93cd6f50c2e3616e8d380142b2fbfe4624`: malformed handshake metadata could pin the protocol family, the MCP control mapping used the trusted-observation constructor despite its contract, and lost-response replay semantics were undocumented. Authorization, frame limits, concurrent revision checks and scratch-injected publication uncertainty passed. R1 spends one remediation slot and earmarks one independent slot for V3 on the repaired digest.
 
 V3 passed the exact R1 manifest independently: 109 core and MCP tests, targeted scratch mutations, post-rename uncertainty injection, formatting and workspace Clippy. The conductor also passed 177 top-level workspace tests and repeated the live three-mode observer smoke on the repaired binary. Closed request `_meta` keys are a documented compatibility limit. Real power-loss and non-Linux behavior remain unverified. Final dispatch use: development 1/4, remediation 1/2, independent verification 3/6 (one protected slot used).
+
+## Community MVP runs
+
+The product gate is a fresh local installation and a documented first workflow through the actual product entry point. MVP claims require a real checkout and independent verification; stable-release and Pro requirements retain their existing gates. P1P and P1SRP remain deferred.
+
+MVP-GIT and MVP-ENTRY use separate ceilings of 4 development, 2 remediation and 6 independent-verification dispatches each, with two verification slots reserved for remediation as above. Commit only independently verified milestones locally.
+
+| Run | Dispatch | Class | Assignment |
+|---|---|---|---|
+| MVP-GIT | D1 | Development | MICHAEL: bounded Git consumer and real repository checks (`ses_da359d442ffeGg0ARR2CM3xqLg`) |
+| MVP-GIT | D2 | Development | MICHAEL: immutable Git binding identifier for reopen |
+| MVP-GIT | D3 | Development | MICHAEL: checked-out roots and Git metadata exclusion for external state |
+| MVP-GIT | V1 | Independent verification | RAPHAEL: inspect exact Git candidate and real checkout fixtures (`ses_da3523273ffeawdcSVOCdY6n4j`) |
+| MVP-GIT | R1 | Remediation | MICHAEL: native symlink status, explicit empty trees, exact planning paths; protected V2 slot earmarked |
+| MVP-GIT | V2 | Independent verification reserve (R1) | RAPHAEL: verify the six-file repair manifest and real Git regressions |
+| MVP-ENTRY | D1 | Development | RAZIEL: entry point and fresh-install acceptance contract (`ses_da359bc08ffeDgKSvluXRjzWOg`) |
+| MVP-ENTRY | D2 | Development | MICHAEL: installer and first-run documentation (`ses_da357a424ffecx24gWS4fusKul`) |
+| MVP-ENTRY | D3 | Development | MICHAEL: native CLI and subprocess checks (`ses_da353ad8effeBHvXygJZXtfJ5Y`) |
+| MVP-ENTRY | D4 | Development | MICHAEL: integrate the final Git identity and managed-path APIs |
+| MVP-ENTRY | V1 | Independent verification | RAPHAEL: review CLI, installer and documentation candidate (`ses_da34dae3bffeeYnKN3GadxUSB9`) |
+| MVP-ENTRY | R1 | Remediation | MICHAEL: checkpoint reopen under restrictive umask, rejected legacy-state side effects and first-run guidance; protected V2 slot earmarked |
+
+The Linux source-install alpha gate is `validate` → `init` → `status` from installed binaries on an owner-provisioned detached linked worktree. A new private checkpoint must reopen in a separate process and match the OpenCode observer projection. Check legacy plan conversion without importing legacy runtime state; reject dirty worktrees and mismatched bindings. OpenCode discovery and raw MCP status are separate checks and require no model turn. This gate does not qualify unattended worker effects.
+
+MVP-GIT V1 held candidate manifest `b208bf8b3d2aab41ff95573713da43983fa351501902e8791245a86a6f5cae3e`: native symlink type changes and explicit empty trees could be missed; planning candidate scopes could match descendants. The 12 bundled tests passed, with 7 independent cases passing and 3 confirming findings. Fixes require independent re-review before a Git milestone.
+
+Conductor accounting for provider refusals: two dispatches of this run (MVP-GIT V2 and MVP-ENTRY R1) were refused by the subagent provider before the worker performed any tool call or file effect. They are recorded with disposition `provider_unavailable`, do not debit a class ceiling, and are not treated as consumed dispatches; the refusals are listed so the record is auditable. Any dispatch that reaches a worker effect is debited normally and is never refunded. MVP-ENTRY R1 did reach an effect on its next attempt (two regression tests written before a second refusal), so that remediation slot is debited.
+
+Dispatch ledger for the community MVP runs:
+
+| Attempt | Run | Class | Disposition |
+|---|---|---|---|
+| V2a | MVP-GIT | Independent verification | `provider_unavailable`, no effect |
+| R1a | MVP-ENTRY | Remediation | `provider_unavailable`, no effect |
+| R1b | MVP-ENTRY | Remediation | Partial effect (2 red regression tests), then `provider_unavailable`; slot debited |
+| V2b | MVP-GIT | Independent verification | Reviewer session reused, refused again by provider; superseded |
+| R1c | MVP-ENTRY | Remediation | Implementer session reused, refused again by provider; superseded |
+| V2c | MVP-GIT | Independent verification | New reviewer session `ses_da3487230ffehnAbWgkkt5sEi5` on the conductor provider after the OpenAI quota exhausted; completes V2 |
+| R1d | MVP-ENTRY | Remediation | New implementer session `ses_da348722dffec64V2OGSreqajI` on the conductor provider; completes R1b/R1c |
+
+Both retries were required by an exhausted provider quota, not by a review finding, so they do not add a development or remediation ceiling; the V2 and R1 slots already debited are the ones being filled.
+
+MVP-ENTRY R1 delivered by `ses_da348722dffec64V2OGSreqajI`: `init` fails closed with `invalid_umask` before writing when the process umask would strip owner bits, `status` requires the native `checkpoint.lock` before opening the store so a legacy-only directory is rejected untouched, and README documents the `/usr/bin/git` profile, the local-config allowlist, the umask requirement and the `status`-before-retry rule. `crates/metatron-core/src/store.rs` and the Git crate were read, not modified. Conductor re-ran the CLI suite in the scratch workspace: 9/9 integration tests passed, including both regressions, and the README allowlist matches `crates/metatron-git/src/git.rs::check_config`. Residual and unproven: POSIX ACLs, filesystems that ignore mode bits, the momentary umask probe if the binary ever becomes threaded, non-CLI store creators keeping their old creation modes, and `status` now refusing native state whose lock was removed.
+
+MVP-GIT V2 passed the repaired manifest independently (`ses_da3487230ffehnAbWgkkt5sEi5`): all three V1 findings closed at the enforcement layer — `-c core.symlinks=true` in the shared Git invocation, `-t` plus an explicit-empty-tree guard in the parser, and exact planning-path equality with a directory-named-write refusal. 22 independent real-Git cases passed, including pre-bind and post-bind symlink swaps with a refreshed stat cache, sha1 and sha256 empty trees, tree removal, in-scope fail-closed, and clean-path controls that kept ordinary trees out of the delta. Workspace suite, 17 Git tests, rustfmt, Clippy and `git diff --check` were green. Review notes: `crates/metatron-cli` is visible to no gate until the entry dispatch adds it, forced `core.filemode=true` fails closed on mounts without an exec bit, tree records are dropped from the public change list, and the direct-child timeout caveat is unchanged.
+
+Planned remaining order: GIT V2 pass → local Git milestone commit → MVP-ENTRY D4 (workspace membership, root lockfile, integrated build and installed-binary smoke) → ENTRY V2 protected repair review of the CLI/README digest → ENTRY V3 general review of the exact integrated candidate → local ENTRY commit. No push.
+
+Current ceilings after these dispositions: MVP-GIT development 3/4, remediation 1/2, independent verification 1/6; MVP-ENTRY development 4/4, remediation 1/2, independent verification 1/6. Each run keeps two protected verification slots.
