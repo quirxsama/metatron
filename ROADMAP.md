@@ -22,9 +22,9 @@ Mode: Orchestra, ceilings 10 concurrent workers and 40 dispatches; retries are d
 | P2D | P0 | RAZIEL | Read-only host contract design from Phase 0 findings | Delivered; [contract](ARCHITECTURE.md#host-adapter-and-recovery), no live host probe |
 | P2A | P1R, P2D | MICHAEL | Official OpenCode SDK/API capability probe and native adapter; real Linux checks plus independently labeled mocks | Linux: 68 adapter tests, Clippy, rustdoc; live round trip passed. Live interrupt and recovery unproven |
 | P2B-D | P1B, P1H | RAZIEL | Design the local Git trust boundary and fixture coverage without mutating projects | Delivered; [contract](ARCHITECTURE.md#local-git-inspection), no fixtures run |
-| P2B | P1R, P2B-D | MICHAEL | Project binding, Git worktree isolation/inspection, scope checks and recovery; dirty worktree and symlink cases | Linux: 165 tests, Clippy, rustdoc; independent review closed all findings |
+| P2B | P1R, P2B-D | MICHAEL | Project binding, Git worktree isolation/inspection, scope checks and recovery; dirty worktree and symlink cases | Core slice committed at `583be0f`; exact-commit review pending; real Git consumer still open |
 | P2C-D | P1B, P2D | RAZIEL | Specify stdio negotiation and channel-bound authorization before coding | Delivered; [contract](ARCHITECTURE.md#local-mcp), no host probe |
-| P2C | P1R, P2C-D | MICHAEL | Local MCP, tool authorization and protocol tests; mutation cannot fake host observations | Pending |
+| P2C | P1R, P2C-D | MICHAEL | Local MCP, tool authorization and protocol tests; mutation cannot fake host observations | Delivered: independently verified; live OpenCode 2.5.0 observer discovery in both protocol families |
 | P3A | P2A, P2B | MICHAEL | Portable v4 skill, profile and specialist contracts, named activation, manual model configuration and migration/install path | Pending |
 | P3B | P2A, P2C | MICHAEL | CLI/TUI using runtime projections; JSON errors, keyboard and resize verification | Pending |
 | P4 | P1R, P4D | RAZIEL → MICHAEL | Separate private build and core pin, project memory, routing compiler, MIR and budget decisions; isolation, determinism and edition parity tests | Pending |
@@ -83,3 +83,52 @@ The independent review found no critical issue and one high: the hold originally
 Residual and unverified, recorded rather than claimed: a journal with no artifact events restores under any attested object format; `ReleaseWorktreeHold` inspects bounds but not coverage and is trusted-driver attestation; `Approve.actor` and `Skip.evidence` remain unbounded trusted control strings (pre-existing P1R low); nothing in the workspace calls `inspect_scopes` or `diff_against_scopes` outside tests, so no live Git or host consumer exists yet; Windows, macOS, case-insensitive filesystems, hard links outside the root, symlink TOCTOU and non-UTF-8 paths are unproven; the capacity model is a worst-case debit model, not a measurement of serialized size. P2C local MCP is not started and moves to the next orchestration run. `delete_session` and `examples/live_smoke.rs` were added, and the example drove the real host end to end under an owner-approved single model turn on `opencode-go/deepseek-v4.1-flash`: connect and `/api/info`, deterministic `ses_cb788feb7dc702fa761816d34f7096a4`, create in a scratch directory, `set_model` (an endpoint the probe never pinned), prompt, 15 events over `/api/event` with zero duplicates, terminal `session.execution.succeeded`, `outcome: succeeded`, confirmed idle, `tokens {input 28509, output 11, cache_read 640}`, advisory cost 0.0 exactly as the probe predicted, and `delete: ok`; exit 0. The session was created in `/tmp/opencode/p2a-smoke`, not in this repository, so the all-`allow` ruleset had no write path into the project.
 
 Remaining P2A gaps, recorded rather than claimed: live interrupt through this client, live recovery of an interrupted or lost session, and whether a host clears `time.idle` while busy. Each needs its own approval-gated turn; the unit-tested mappings are not a substitute.
+
+## P2C run: independent dispatch budgets
+
+Order: exact-commit P2B verification (RAPHAEL) → local MCP implementation
+(MICHAEL) → independent MCP verification (RAPHAEL). Any blocking finding loops
+through scoped remediation and fresh verification. P1P and P1SRP remain queued.
+Historical dispatches above are not charged to this run.
+
+Freeze three non-transferable ceilings at launch: development **4**, remediation
+**2**, independent verification **6** (total **12**, including retries). Keep two
+verification slots exclusively for remediation follow-ups; general reviews can
+use at most four. These are dispatch counts, separate from provider spend and
+concurrency limits.
+
+- The conductor assigns the class from the approved task or a recorded
+  security/correctness finding; workers and MCP callers cannot classify or
+  dispatch work. Before starting remediation, atomically debit its dispatch
+  and earmark one follow-up slot in the verification reserve. Refuse
+  remediation admission if either is unavailable.
+- The reserved slot can only be consumed by an independent, read-only reviewer
+  for the same finding and its repaired artifact digest. It survives normal
+  budget exhaustion, restart and ambiguous dispatch. Changed artifacts need
+  fresh review; failed or unavailable reviews keep the gate open. Release an
+  unspent slot only when the repair is explicitly abandoned and excluded.
+- Persist the frozen ceilings plus each dispatch's unique attempt ID, class,
+  task/finding, assigned role, review reservation, artifact digest once known,
+  and disposition before external effects. Use the same locked revision check
+  as dispatch admission; replay reconstructs counters and reservations. Never
+  refund a started or ambiguous dispatch. Record denials without allocating
+  additional dispatches. Exhausted reserve means blocked, never approved.
+
+This is a conductor policy for this run and a design for future runtime
+enforcement; it does not change checkpoint formats or add MCP budget controls.
+
+| Dispatch | Class | Assignment |
+|---|---|---|
+| V1 | Independent verification | RAPHAEL: verify exact `583be0f` and N1/N2/N3 |
+| D1 | Development | MICHAEL: implement the private local MCP transport |
+| V2 | Independent verification | RAPHAEL: review the private local MCP candidate |
+| R1 | Remediation | MICHAEL: address V2 metadata validation, control boundary and replay documentation |
+| V3 | Independent verification reserve (R1) | RAPHAEL: recheck V2 findings on R1 manifest `638d0bf9c324f6bddc449bf16f20938863cd9a0245acbf8286803a87b2631db6` |
+
+V1 reviewed the exact commit from a scratch `git archive`. The 41 scope/worktree tests, two capacity tests and one evidence grammar test passed. Scratch mutations failed at their expected assertions. N1 passes for supported textual paths only; N2 passes for dirty holds (`Unknown` blocks writers); N3 passes for bounded payloads at zero debit slack, not necessarily at a serialized size of 1 MiB. The previous workspace count of 168 included subprocess helpers; the baseline has 165 top-level tests. Live Git/host integration, release coverage, control-string bounds and platform/filesystem checks remain open. P2C does not close them.
+
+D1 added `crates/metatron-mcp`. Against the built binary, an isolated OpenCode 2.5.0 server connected in both families: legacy `initialize` → `notifications/initialized` → `tools/list`, modern `server/discover` → `tools/list`. The default `auto` setting also negotiated modern. All three connections advertised only `status` on an observer pipe and left the checkpoint byte-for-byte unchanged. The live check used no model turn and did not exercise conductor mutations; spawned-binary tests cover those separately. Linux: 173 top-level workspace tests, formatting and Clippy passed.
+
+V2 blocked candidate manifest `33e18a7dfa963d218ba3cf5fd1f05a93cd6f50c2e3616e8d380142b2fbfe4624`: malformed handshake metadata could pin the protocol family, the MCP control mapping used the trusted-observation constructor despite its contract, and lost-response replay semantics were undocumented. Authorization, frame limits, concurrent revision checks and scratch-injected publication uncertainty passed. R1 spends one remediation slot and earmarks one independent slot for V3 on the repaired digest.
+
+V3 passed the exact R1 manifest independently: 109 core and MCP tests, targeted scratch mutations, post-rename uncertainty injection, formatting and workspace Clippy. The conductor also passed 177 top-level workspace tests and repeated the live three-mode observer smoke on the repaired binary. Closed request `_meta` keys are a documented compatibility limit. Real power-loss and non-Linux behavior remain unverified. Final dispatch use: development 1/4, remediation 1/2, independent verification 3/6 (one protected slot used).

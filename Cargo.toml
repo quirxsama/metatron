@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/metatron-core", "crates/metatron-host-opencode"]
+members = ["crates/metatron-core", "crates/metatron-host-opencode", "crates/metatron-mcp"]
 resolver = "3"
 
 [workspace.package]

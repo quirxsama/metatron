@@ -86,6 +86,14 @@ impl From<LifecycleError> for RuntimeError {
 
 type Result<T> = std::result::Result<T, RuntimeError>;
 
+/// Ledger controls an authorized caller can request without supplying evidence.
+pub enum ControlIntent {
+    Pause,
+    Resume,
+    Cancel,
+    Retry(String),
+}
+
 /// Private host or check-runner observation. Deserialized values and worker
 /// claims must not be promoted into this type by a transport.
 pub struct Attestation(pub(crate) TrustedAction);
@@ -166,6 +174,21 @@ impl Runtime {
             let reservation = run.reserve(task)?;
             run.apply_trusted(TrustedAction::ReservationPersisted(reservation.clone()))?;
             Ok(reservation)
+        })
+    }
+
+    /// Publish a ledger-only control at the expected revision. The caller must
+    /// authorize the request; this method does not dispatch or stop workers.
+    pub fn control(&mut self, expected: Revision, intent: ControlIntent) -> Result<Committed<()>> {
+        let action = match intent {
+            ControlIntent::Pause => TrustedAction::Pause,
+            ControlIntent::Resume => TrustedAction::Resume,
+            ControlIntent::Cancel => TrustedAction::Cancel,
+            ControlIntent::Retry(task) => TrustedAction::Retry(task),
+        };
+        self.update(expected, |run| {
+            check_action(&action)?;
+            Ok(run.apply_trusted(action)?)
         })
     }
 
@@ -897,18 +920,9 @@ mod tests {
         let filled = fill_available_capacity(&mut live, bound);
 
         // The control plane stays writable while every reserved slot is used.
-        let paused = live
-            .attest(
-                filled,
-                Attestation::from_trusted_driver(TrustedAction::Pause),
-            )
-            .unwrap()
-            .revision;
+        let paused = live.control(filled, ControlIntent::Pause).unwrap().revision;
         let resumed = live
-            .attest(
-                paused,
-                Attestation::from_trusted_driver(TrustedAction::Resume),
-            )
+            .control(paused, ControlIntent::Resume)
             .unwrap()
             .revision;
 

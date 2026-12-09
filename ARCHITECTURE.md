@@ -63,11 +63,15 @@ Bind literal scopes component by component, reject links and ambiguous aliases, 
 
 The current core slice implements only the planning-time part: lexical scope validation, filesystem inspection, exact-case structural comparison and a labelled settlement. It has no runtime or host consumer yet. Nothing in this repository runs those functions against a live checkout, and checkout-level "one active attempt" remains a host responsibility that the core neither enforces nor assumes; the core also does not create, reset or inspect a worktree through Git. A failed settlement freezes the task's declared writes, its declared reads and the observed dirty paths. An `Unknown` settlement freezes every candidate write as a whole-tree barrier, because no declared scope can be trusted without an observation. Only a structured `ReleaseWorktreeHold` — a non-empty, bounded list of repository-relative evidence paths plus an evidence reference — clears the freeze. These are ledger invariants: they exclude conflicting tasks from the next ready batch, and they neither prevent nor revert a write. The checkout's Git object format is mandatory at run creation and is not stored in the journal; a checkpoint-v1 restore is re-checked against the runtime-attested format, and lenient fingerprint parsing exists only for that compatibility path.
 
+The core compares supported UTF-8 evidence paths literally; glob-looking names are never expanded. This is a bounded textual grammar, not a complete Linux filename representation: drive-like prefixes and control characters are rejected, non-UTF-8 paths are unrepresentable, and path lists have size and count limits. A future Git consumer must treat incomplete or unrepresentable evidence as `Unknown` rather than omitting it. The release attestation validates shape and bounds, not coverage of the held paths.
+
 ## Local MCP
 
 Use newline-delimited JSON-RPC over private stdio, protocol-only stdout and redacted stderr. Support the modern `2026-07-28` discovery and version metadata path or the legacy `2025-11-25` initialization path, with one revision family per process. Require a launch-bound principal outside RPC; no message field supplies identity, run binding or permissions.
 
 The conductor channel may request bounded status and revision-checked ledger mutations for reserve, pause, resume, cancel, and retry. Cancellation does not prove host stop or release scope. A worker channel may only report for its exact authenticated attempt and remains disabled until launch isolation is demonstrated. No transport caller can submit approvals, host effects, terminal or worktree observations, attestations, review, verification or usage. The driver provides trusted observations independently. Strict request shapes and frame limits apply before a transaction; reply success only after durable publication. Ambiguous persistence requires reread and reconciliation.
+
+The current stdio profile accepts only its recognized request `_meta` keys; vendor request metadata is rejected in both protocol families. Well-formed capability extensions in the handshake are accepted within the message limits.
 
 ## Dependency decisions
 
