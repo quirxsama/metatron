@@ -10,10 +10,14 @@ use serde::{Deserialize, Serialize};
 use crate::plan::{Mode, Plan, Role, Task, ValidatedPlan, scopes_overlap};
 use crate::worktree::evidence_path;
 
-const CHECKPOINT_VERSION: u32 = 1;
+const CHECKPOINT_VERSION: u32 = 2;
 const MAX_ATTEMPTS: u8 = 3;
 const MAX_VERIFICATIONS_PER_ATTEMPT: u8 = 2;
 const MAX_VERIFICATION_FIELD_BYTES: usize = 512;
+const MAX_BUDGET_APPROVALS: u8 = 16;
+const MAX_BUDGET_RECORDS_PER_ATTEMPT: u8 = 8;
+const MAX_BUDGET_FIELD_BYTES: usize = 512;
+const MAX_BUDGET_CURRENCY_BYTES: usize = 32;
 pub(crate) const MAX_SETTLEMENT_PATHS: usize = 32;
 pub(crate) const MAX_SETTLEMENT_PATH_BYTES: usize = 256;
 pub(crate) const MAX_SETTLEMENT_PATH_BYTES_TOTAL: usize = 2048;
@@ -315,6 +319,108 @@ pub struct Verification {
     pub review: ReviewObservation,
 }
 
+/// The run-wide budget ceiling frozen by the first [`Run::approve_budget`].
+///
+/// The ceiling is a journaled claim, not an attestation: this crate only records
+/// and compares it. Figures are integer micro-units and token counts; no currency
+/// conversion, rounding or exchange-rate lookup happens here.
+///
+/// Bounds: `currency` is non-blank and fewer than 32 bytes; `unknown_attempts` is
+/// the number of attempts whose recorded figures may remain partially unknown
+/// before [`Run::reserve`] is refused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetCeiling {
+    /// Non-blank, fewer than 32 bytes, exactly compared byte-for-byte.
+    pub currency: String,
+    pub cost_micros: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub unknown_attempts: u32,
+}
+
+/// The approved estimate for one attempt. Every figure is a known, non-negative
+/// integer because an estimate has no unknown dimension.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetEstimate {
+    pub cost_micros: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+/// An approval that estimates one open attempt against the run ceiling.
+///
+/// `attempt` is the open attempt's task identifier: the journal never has two
+/// open attempts for one task, so it resolves to exactly one [`AttemptId`] at the
+/// time the event is recorded. Approvals are per attempt and never satisfy a
+/// task or run approval requirement.
+///
+/// Bounds: `attempt` is non-blank; `actor` and `evidence` are non-blank and fewer
+/// than 512 bytes; the ceiling obeys [`BudgetCeiling`]'s bounds. At most 16
+/// approvals may be recorded in a run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetApproval {
+    pub ceiling: BudgetCeiling,
+    pub attempt: String,
+    pub estimate: BudgetEstimate,
+    /// Non-blank, fewer than 512 bytes.
+    pub actor: String,
+    /// Non-blank, fewer than 512 bytes.
+    pub evidence: String,
+}
+
+/// A recorded, cumulative spend figure for one open attempt.
+///
+/// Each field is the attempt's total, not a delta. `None` means the figure is
+/// unknown and is never counted as zero; an attempt with any unknown field is an
+/// unknown attempt. A later record may raise a known figure or fill an unknown
+/// one, but it may not lower a known figure or replace it with `None`.
+///
+/// Bounds: `attempt` and `currency` are non-blank; `currency` is fewer than 32
+/// bytes and must equal the frozen ceiling; `actor` and `evidence` are non-blank
+/// and fewer than 512 bytes. At most eight records may be recorded per attempt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetRecord {
+    pub attempt: String,
+    pub currency: String,
+    pub cost_micros: Option<u64>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    /// Non-blank, fewer than 512 bytes.
+    pub actor: String,
+    /// Non-blank, fewer than 512 bytes.
+    pub evidence: String,
+}
+
+/// Summed budget figures. Recorded and estimated totals are always reported
+/// separately; this type never merges them into one spend figure.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetTotals {
+    pub cost_micros: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+/// The budget state a run can report.
+///
+/// `ceiling` is `None` until the first approval freezes it. `recorded` sums each
+/// attempt's latest cumulative figure; `estimated` sums the estimates of approved
+/// attempts that have no record yet (still pending). They are never added
+/// together. `unknown_attempts` counts attempts whose latest record has at least
+/// one unknown figure.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetStatus {
+    pub ceiling: Option<BudgetCeiling>,
+    pub recorded: BudgetTotals,
+    pub estimated: BudgetTotals,
+    pub unknown_attempts: u32,
+}
+
 /// Attestations from authenticated runtime control, adapters or evidence runners.
 /// Serde is for the private ledger, not a public command/authentication protocol.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -391,6 +497,13 @@ pub enum EventKind {
     Trusted(TrustedAction),
     WorkerReported(WorkerReport),
     RecoveryStarted,
+    /// Budget accounting only. It is not a [`TrustedAction`], grants no
+    /// dispatch or approval authority and cannot be recorded by
+    /// [`ArchivedRun`].
+    BudgetApproved(BudgetApproval),
+    /// Budget accounting only, with the same limits as
+    /// [`Self::BudgetApproved`].
+    BudgetRecorded(BudgetRecord),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -454,6 +567,25 @@ impl LifecycleError {
     /// authority from a read-only entry point.
     pub const LIVE_CHECKOUT_UNVERIFIED: Self =
         Self("archived replay cannot verify the live checkout binding");
+
+    /// The approval is malformed, duplicates an attempt, or would exceed the
+    /// sixteen-approval bound.
+    pub const BUDGET_APPROVAL_INVALID: Self = Self("budget_approval_invalid");
+    /// The approval does not name an attempt the journal has open.
+    pub const BUDGET_ATTEMPT_UNKNOWN: Self = Self("budget_attempt_unknown");
+    /// The first approval already froze a different ceiling.
+    pub const BUDGET_CEILING_FROZEN: Self = Self("budget_ceiling_frozen");
+    /// No approval has frozen a ceiling yet.
+    pub const BUDGET_CEILING_MISSING: Self = Self("budget_ceiling_missing");
+    /// The record names a currency other than the frozen ceiling's.
+    pub const BUDGET_CURRENCY_MISMATCH: Self = Self("budget_currency_mismatch");
+    /// The record is malformed or would exceed the eight-record bound.
+    pub const BUDGET_RECORD_INVALID: Self = Self("budget_record_invalid");
+    /// The record would lower a known figure or replace it with `None`.
+    pub const BUDGET_RECORD_CONTRADICTION: Self = Self("budget_record_contradiction");
+    /// `reserve` is refused because a frozen ceiling or its unknown-attempt cap
+    /// is exhausted.
+    pub const BUDGET_EXHAUSTED: Self = Self("budget_exhausted");
 }
 
 impl fmt::Display for LifecycleError {
@@ -548,6 +680,36 @@ impl WorktreeHold {
     }
 }
 
+/// One attempt's cumulative budget accounting, keyed by its full identity so a
+/// retry starts from a clean estimate instead of inheriting an earlier record.
+#[derive(Debug)]
+struct BudgetAttempt {
+    /// Set by an approval; `None` when a record arrived before any approval.
+    estimate: Option<BudgetEstimate>,
+    /// The latest cumulative record. Records replace, they do not add.
+    recorded: Option<BudgetFigures>,
+    records: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BudgetFigures {
+    cost_micros: Option<u64>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+}
+
+impl BudgetFigures {
+    fn refines(self, next: Self) -> bool {
+        refines(self.cost_micros, next.cost_micros)
+            && refines(self.input_tokens, next.input_tokens)
+            && refines(self.output_tokens, next.output_tokens)
+    }
+}
+
+fn refines(previous: Option<u64>, next: Option<u64>) -> bool {
+    previous.is_none_or(|before| next.is_some_and(|after| after >= before))
+}
+
 #[derive(Debug)]
 pub struct Run {
     plan: ValidatedPlan,
@@ -561,6 +723,9 @@ pub struct Run {
     handles: BTreeSet<String>,
     reconcile: BTreeSet<AttemptId>,
     last_negative: BTreeMap<(String, ArtifactFingerprint), u64>,
+    budget_ceiling: Option<BudgetCeiling>,
+    budgets: BTreeMap<AttemptId, BudgetAttempt>,
+    budget_approvals: u8,
     object_format: ObjectFormat,
     dispatches: usize,
     events: Vec<Event>,
@@ -611,6 +776,9 @@ impl Run {
             handles: BTreeSet::new(),
             reconcile: BTreeSet::new(),
             last_negative: BTreeMap::new(),
+            budget_ceiling: None,
+            budgets: BTreeMap::new(),
+            budget_approvals: 0,
             object_format,
             dispatches: 0,
             events: Vec::new(),
@@ -832,6 +1000,7 @@ impl Run {
     /// Reserve work from the next batch. The host must not spawn from this result;
     /// it first needs an acknowledgement of the durable checkpoint commit.
     pub fn reserve(&mut self, task: &str) -> Result<Reservation> {
+        self.check_budget_exhaustion()?;
         let reservation = Reservation {
             attempt: AttemptId {
                 run_id: self.context.run_id.clone(),
@@ -860,6 +1029,75 @@ impl Run {
         self.append(EventKind::WorkerReported(report))
     }
 
+    /// Record a budget approval for an open attempt and freeze the run ceiling.
+    ///
+    /// The first approval freezes [`BudgetCeiling`]; every later approval must
+    /// repeat it exactly. An approval is accounting only: it does not satisfy a
+    /// task or run approval requirement and it does not authorize dispatch.
+    /// Approving an attempt the journal has not opened is refused, as is a
+    /// duplicate approval for the same attempt and the seventeenth approval.
+    pub fn approve_budget(&mut self, approval: BudgetApproval) -> Result<()> {
+        self.append(EventKind::BudgetApproved(approval))
+    }
+
+    /// Record one attempt's cumulative spend. `None` figures stay unknown; they
+    /// are never counted as zero.
+    ///
+    /// Refused without a frozen ceiling, for an attempt that is not open, for a
+    /// currency that differs from the ceiling, for a malformed or over-limit
+    /// record, and for a record that would lower a known figure or turn it back
+    /// into an unknown one.
+    pub fn record_budget(&mut self, record: BudgetRecord) -> Result<()> {
+        self.append(EventKind::BudgetRecorded(record))
+    }
+
+    /// The frozen ceiling, separate recorded and estimated totals, and the count
+    /// of attempts whose latest record is partially unknown.
+    pub fn budget_status(&self) -> BudgetStatus {
+        let mut status = BudgetStatus {
+            ceiling: self.budget_ceiling.clone(),
+            recorded: BudgetTotals::default(),
+            estimated: BudgetTotals::default(),
+            unknown_attempts: 0,
+        };
+        for budget in self.budgets.values() {
+            if let Some(figures) = budget.recorded {
+                status.recorded.cost_micros = status
+                    .recorded
+                    .cost_micros
+                    .saturating_add(figures.cost_micros.unwrap_or(0));
+                status.recorded.input_tokens = status
+                    .recorded
+                    .input_tokens
+                    .saturating_add(figures.input_tokens.unwrap_or(0));
+                status.recorded.output_tokens = status
+                    .recorded
+                    .output_tokens
+                    .saturating_add(figures.output_tokens.unwrap_or(0));
+                if figures.cost_micros.is_none()
+                    || figures.input_tokens.is_none()
+                    || figures.output_tokens.is_none()
+                {
+                    status.unknown_attempts = status.unknown_attempts.saturating_add(1);
+                }
+            } else if let Some(estimate) = budget.estimate {
+                status.estimated.cost_micros = status
+                    .estimated
+                    .cost_micros
+                    .saturating_add(estimate.cost_micros);
+                status.estimated.input_tokens = status
+                    .estimated
+                    .input_tokens
+                    .saturating_add(estimate.input_tokens);
+                status.estimated.output_tokens = status
+                    .estimated
+                    .output_tokens
+                    .saturating_add(estimate.output_tokens);
+            }
+        }
+        status
+    }
+
     fn next_sequence(&self) -> u64 {
         self.events.len() as u64 + 1
     }
@@ -885,6 +1123,8 @@ impl Run {
                     .map(|attempt| attempt.reservation.attempt.clone())
                     .collect();
             }
+            EventKind::BudgetApproved(approval) => self.record_budget_approval(approval)?,
+            EventKind::BudgetRecorded(record) => self.record_budget_record(record)?,
         }
         self.events.push(event);
         Ok(())
@@ -1152,6 +1392,133 @@ impl Run {
                 Ok(())
             }
         }
+    }
+
+    /// Refuse a new reservation when the frozen ceiling would be crossed by
+    /// recorded totals plus the estimates still counted as pending, or when the
+    /// recorded unknown-attempt count has reached the ceiling's cap.
+    ///
+    /// Recorded figures replace their attempt's estimate; an attempt is pending
+    /// only until its first record, so the two totals are never added together.
+    fn check_budget_exhaustion(&self) -> Result<()> {
+        let Some(ceiling) = &self.budget_ceiling else {
+            return Ok(());
+        };
+        let (mut cost, mut input, mut output) = (0u128, 0u128, 0u128);
+        let mut unknown = 0u32;
+        for budget in self.budgets.values() {
+            if let Some(figures) = budget.recorded {
+                cost += u128::from(figures.cost_micros.unwrap_or(0));
+                input += u128::from(figures.input_tokens.unwrap_or(0));
+                output += u128::from(figures.output_tokens.unwrap_or(0));
+                if figures.cost_micros.is_none()
+                    || figures.input_tokens.is_none()
+                    || figures.output_tokens.is_none()
+                {
+                    unknown = unknown.saturating_add(1);
+                }
+            } else if let Some(estimate) = budget.estimate {
+                cost += u128::from(estimate.cost_micros);
+                input += u128::from(estimate.input_tokens);
+                output += u128::from(estimate.output_tokens);
+            }
+        }
+        require_budget(
+            cost <= u128::from(ceiling.cost_micros)
+                && input <= u128::from(ceiling.input_tokens)
+                && output <= u128::from(ceiling.output_tokens)
+                && unknown < ceiling.unknown_attempts,
+            LifecycleError::BUDGET_EXHAUSTED,
+        )
+    }
+
+    /// Resolve an open attempt's task identifier to its full identity. A task
+    /// has at most one open attempt, and a closed attempt is not found.
+    fn budget_attempt(&self, attempt: &str) -> Result<AttemptId> {
+        self.open
+            .values()
+            .find(|open| open.reservation.attempt.task == attempt)
+            .map(|open| open.reservation.attempt.clone())
+            .ok_or(LifecycleError::BUDGET_ATTEMPT_UNKNOWN)
+    }
+
+    fn record_budget_approval(&mut self, approval: &BudgetApproval) -> Result<()> {
+        require_budget(
+            nonblank(&approval.attempt)
+                && budget_field(&approval.actor)
+                && budget_field(&approval.evidence)
+                && budget_currency(&approval.ceiling.currency)
+                && self.budget_approvals < MAX_BUDGET_APPROVALS,
+            LifecycleError::BUDGET_APPROVAL_INVALID,
+        )?;
+        let id = self.budget_attempt(&approval.attempt)?;
+        match &self.budget_ceiling {
+            Some(frozen) => require_budget(
+                frozen == &approval.ceiling,
+                LifecycleError::BUDGET_CEILING_FROZEN,
+            )?,
+            None => self.budget_ceiling = Some(approval.ceiling.clone()),
+        }
+        require_budget(
+            self.budgets
+                .get(&id)
+                .is_none_or(|budget| budget.estimate.is_none()),
+            LifecycleError::BUDGET_APPROVAL_INVALID,
+        )?;
+        let budget = self.budgets.entry(id).or_insert(BudgetAttempt {
+            estimate: None,
+            recorded: None,
+            records: 0,
+        });
+        budget.estimate = Some(approval.estimate);
+        self.budget_approvals += 1;
+        Ok(())
+    }
+
+    fn record_budget_record(&mut self, record: &BudgetRecord) -> Result<()> {
+        require_budget(
+            nonblank(&record.attempt)
+                && budget_field(&record.actor)
+                && budget_field(&record.evidence),
+            LifecycleError::BUDGET_RECORD_INVALID,
+        )?;
+        let ceiling = self
+            .budget_ceiling
+            .as_ref()
+            .ok_or(LifecycleError::BUDGET_CEILING_MISSING)?;
+        require_budget(
+            budget_currency(&record.currency),
+            LifecycleError::BUDGET_RECORD_INVALID,
+        )?;
+        let id = self.budget_attempt(&record.attempt)?;
+        require_budget(
+            record.currency == ceiling.currency,
+            LifecycleError::BUDGET_CURRENCY_MISMATCH,
+        )?;
+        let budget = self.budgets.get(&id);
+        require_budget(
+            budget.is_none_or(|budget| budget.records < MAX_BUDGET_RECORDS_PER_ATTEMPT),
+            LifecycleError::BUDGET_RECORD_INVALID,
+        )?;
+        let figures = BudgetFigures {
+            cost_micros: record.cost_micros,
+            input_tokens: record.input_tokens,
+            output_tokens: record.output_tokens,
+        };
+        if let Some(previous) = budget.and_then(|budget| budget.recorded) {
+            require_budget(
+                previous.refines(figures),
+                LifecycleError::BUDGET_RECORD_CONTRADICTION,
+            )?;
+        }
+        let budget = self.budgets.entry(id).or_insert(BudgetAttempt {
+            estimate: None,
+            recorded: None,
+            records: 0,
+        });
+        budget.recorded = Some(figures);
+        budget.records += 1;
+        Ok(())
     }
 
     fn can_dispatch(&self) -> Result<()> {
@@ -1496,6 +1863,17 @@ fn verification_field(value: &str) -> bool {
     value.len() <= MAX_VERIFICATION_FIELD_BYTES && nonblank(value)
 }
 
+/// Budget actor and evidence bounds: non-blank and strictly fewer than 512
+/// bytes, so a maximal accepted value never reaches the cap.
+fn budget_field(value: &str) -> bool {
+    nonblank(value) && value.len() < MAX_BUDGET_FIELD_BYTES
+}
+
+/// Currency bounds: non-blank and strictly fewer than 32 bytes.
+fn budget_currency(value: &str) -> bool {
+    nonblank(value) && value.len() < MAX_BUDGET_CURRENCY_BYTES
+}
+
 /// Settlement and release evidence paths are bounded because they are recorded
 /// in the checkpoint and are only a sample of an inspection result, never a
 /// complete diff. `evidence_path` applies the evidence grammar, not the
@@ -1535,6 +1913,10 @@ fn require(condition: bool, message: &'static str) -> Result<()> {
     } else {
         Err(LifecycleError(message))
     }
+}
+
+fn require_budget(condition: bool, error: LifecycleError) -> Result<()> {
+    if condition { Ok(()) } else { Err(error) }
 }
 
 #[cfg(test)]
@@ -1827,5 +2209,446 @@ mod tests {
         assert_eq!(archived.events().len(), 0);
         assert_eq!(archived.run().ready(), vec!["A", "B"]);
         assert_eq!(archived.run().occupied_slots(), 0);
+    }
+
+    fn ceiling(cost: u64, input: u64, output: u64, unknown: u32) -> BudgetCeiling {
+        BudgetCeiling {
+            currency: "USD".into(),
+            cost_micros: cost,
+            input_tokens: input,
+            output_tokens: output,
+            unknown_attempts: unknown,
+        }
+    }
+
+    fn estimate(cost: u64, input: u64, output: u64) -> BudgetEstimate {
+        BudgetEstimate {
+            cost_micros: cost,
+            input_tokens: input,
+            output_tokens: output,
+        }
+    }
+
+    fn approval(attempt: &str, ceiling: BudgetCeiling, estimate: BudgetEstimate) -> BudgetApproval {
+        BudgetApproval {
+            ceiling,
+            attempt: attempt.into(),
+            estimate,
+            actor: "operator".into(),
+            evidence: "budget-grant".into(),
+        }
+    }
+
+    fn record(
+        attempt: &str,
+        cost: Option<u64>,
+        input: Option<u64>,
+        output: Option<u64>,
+    ) -> BudgetRecord {
+        BudgetRecord {
+            attempt: attempt.into(),
+            currency: "USD".into(),
+            cost_micros: cost,
+            input_tokens: input,
+            output_tokens: output,
+            actor: "operator".into(),
+            evidence: "ledger-entry".into(),
+        }
+    }
+
+    #[test]
+    fn budget_journal_round_trips_at_version_two() {
+        let mut run = fresh("tree-A");
+        let _ = reserve(&mut run, "A");
+        let frozen = ceiling(10_000, 1_000, 1_000, 2);
+        run.approve_budget(approval("A", frozen.clone(), estimate(1_000, 100, 100)))
+            .unwrap();
+        run.record_budget(record("A", Some(900), Some(90), Some(80)))
+            .unwrap();
+
+        let status = run.budget_status();
+        assert_eq!(status.ceiling, Some(frozen));
+        assert_eq!(
+            status.recorded,
+            BudgetTotals {
+                cost_micros: 900,
+                input_tokens: 90,
+                output_tokens: 80,
+            }
+        );
+        assert_eq!(status.estimated, BudgetTotals::default());
+        assert_eq!(status.unknown_attempts, 0);
+        assert_eq!(
+            run.events()
+                .iter()
+                .filter(|event| matches!(event.kind, EventKind::BudgetApproved(_)))
+                .count(),
+            1
+        );
+
+        let checkpoint = stored(&run);
+        assert_eq!(checkpoint.version(), 2);
+        let wire = serde_json::to_value(&checkpoint).unwrap();
+        assert_eq!(wire["version"], json!(2));
+        let restored = Run::restore(checkpoint, context("tree-A"), ObjectFormat::Sha1).unwrap();
+        assert_eq!(restored.budget_status(), status);
+        assert_eq!(
+            restored
+                .events()
+                .iter()
+                .filter(|event| matches!(event.kind, EventKind::BudgetRecorded(_)))
+                .count(),
+            1
+        );
+        // The recovery fence is the only appended event; the budget journal is
+        // replayed, not rewritten.
+        assert!(matches!(
+            restored.events().last().unwrap().kind,
+            EventKind::RecoveryStarted
+        ));
+    }
+
+    #[test]
+    fn budget_first_approval_freezes_the_ceiling() {
+        let mut run = fresh("tree-A");
+        let _ = reserve(&mut run, "A");
+        let frozen = ceiling(1_000, 1_000, 1_000, 2);
+        run.approve_budget(approval("A", frozen.clone(), estimate(100, 10, 10)))
+            .unwrap();
+        assert_eq!(run.budget_status().ceiling, Some(frozen.clone()));
+
+        let _ = reserve(&mut run, "B");
+        let error = run
+            .approve_budget(approval(
+                "B",
+                ceiling(2_000, 1_000, 1_000, 2),
+                estimate(0, 0, 0),
+            ))
+            .unwrap_err();
+        assert_eq!(error, LifecycleError::BUDGET_CEILING_FROZEN);
+
+        let mut other_currency = frozen.clone();
+        other_currency.currency = "EUR".into();
+        let error = run
+            .approve_budget(approval("B", other_currency, estimate(0, 0, 0)))
+            .unwrap_err();
+        assert_eq!(error, LifecycleError::BUDGET_CEILING_FROZEN);
+
+        run.approve_budget(approval("B", frozen.clone(), estimate(0, 0, 0)))
+            .unwrap();
+        assert_eq!(run.budget_status().ceiling, Some(frozen));
+        assert_eq!(run.budget_status().estimated.cost_micros, 100);
+    }
+
+    #[test]
+    fn budget_records_require_the_frozen_currency() {
+        let mut run = fresh("tree-A");
+        let _ = reserve(&mut run, "A");
+        assert_eq!(
+            run.record_budget(record("A", Some(1), Some(1), Some(1)))
+                .unwrap_err(),
+            LifecycleError::BUDGET_CEILING_MISSING
+        );
+
+        run.approve_budget(approval(
+            "A",
+            ceiling(1_000, 1_000, 1_000, 2),
+            estimate(10, 1, 1),
+        ))
+        .unwrap();
+        let mut mismatched = record("A", Some(1), Some(1), Some(1));
+        mismatched.currency = "EUR".into();
+        assert_eq!(
+            run.record_budget(mismatched).unwrap_err(),
+            LifecycleError::BUDGET_CURRENCY_MISMATCH
+        );
+        run.record_budget(record("A", Some(1), Some(1), Some(1)))
+            .unwrap();
+        assert_eq!(run.budget_status().recorded.cost_micros, 1);
+    }
+
+    #[test]
+    fn budget_estimates_block_reserve_until_a_record_replaces_them() {
+        let mut run = fresh("tree-A");
+        let _ = reserve(&mut run, "A");
+        run.approve_budget(approval(
+            "A",
+            ceiling(100, 1_000, 1_000, 4),
+            estimate(101, 1, 1),
+        ))
+        .unwrap();
+        assert_eq!(run.budget_status().estimated.cost_micros, 101);
+        assert_eq!(
+            run.reserve("B").unwrap_err(),
+            LifecycleError::BUDGET_EXHAUSTED
+        );
+
+        run.record_budget(record("A", Some(50), Some(1), Some(1)))
+            .unwrap();
+        assert_eq!(run.budget_status().estimated, BudgetTotals::default());
+        assert_eq!(run.budget_status().recorded.cost_micros, 50);
+        let b = run.reserve("B").unwrap();
+        assert_eq!(b.attempt.task, "B");
+    }
+
+    #[test]
+    fn budget_unknown_attempt_cap_blocks_reserve() {
+        let mut run = fresh("tree-A");
+        let _ = reserve(&mut run, "A");
+        run.approve_budget(approval(
+            "A",
+            ceiling(1_000, 1_000, 1_000, 1),
+            estimate(1, 1, 1),
+        ))
+        .unwrap();
+        run.record_budget(record("A", None, None, None)).unwrap();
+        assert_eq!(run.budget_status().unknown_attempts, 1);
+        assert_eq!(
+            run.reserve("B").unwrap_err(),
+            LifecycleError::BUDGET_EXHAUSTED
+        );
+
+        // A later record may fill unknown figures with known ones; the counter
+        // then drops and dispatch is admitted again.
+        run.record_budget(record("A", Some(1), Some(1), Some(1)))
+            .unwrap();
+        assert_eq!(run.budget_status().unknown_attempts, 0);
+        let b = run.reserve("B").unwrap();
+        assert_eq!(b.attempt.task, "B");
+    }
+
+    #[test]
+    fn budget_approvals_are_bounded() {
+        let tasks: Vec<Value> = (0..17)
+            .map(|index| {
+                json!({
+                    "id": format!("T{index}"), "role": "FORGE", "archangel": "MICHAEL",
+                    "goal": "Implement", "depends_on": [], "reads": [],
+                    "writes": [format!("t{index}")], "checks": ["test"], "skills": [],
+                    "approvals": []
+                })
+            })
+            .collect();
+        let plan = ValidatedPlan::parse(
+            &json!({
+                "mode": "Orchestra", "run_id": "run-1", "max_parallel": 10,
+                "max_dispatches": 40, "tasks": tasks
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut run = Run::new(plan, context("tree-A"), ObjectFormat::Sha1).unwrap();
+        let frozen = ceiling(1_000_000, 1_000_000, 1_000_000, 4);
+        for index in 0..16 {
+            let task = format!("T{index}");
+            let reservation = reserve(&mut run, &task);
+            run.approve_budget(approval(&task, frozen.clone(), estimate(0, 0, 0)))
+                .unwrap();
+            run.apply_trusted(TrustedAction::Terminal {
+                attempt: reservation.attempt.clone(),
+                observation: TerminalObservation::NoWorker,
+            })
+            .unwrap();
+            run.apply_trusted(TrustedAction::SettleFailure {
+                attempt: reservation.attempt,
+                worktree: FailedWorktree::BaselineRestored,
+                evidence: "clean-inspection".into(),
+            })
+            .unwrap();
+        }
+        assert_eq!(run.budget_status().ceiling, Some(frozen.clone()));
+
+        let reservation = reserve(&mut run, "T16");
+        assert_eq!(
+            run.approve_budget(approval("T16", frozen, estimate(0, 0, 0)))
+                .unwrap_err(),
+            LifecycleError::BUDGET_APPROVAL_INVALID
+        );
+        // The refused approval left no event behind.
+        assert_eq!(
+            run.events().last().unwrap().sequence,
+            reservation.sequence + 1
+        );
+    }
+
+    #[test]
+    fn budget_records_are_bounded_and_must_refine() {
+        let mut run = fresh("tree-A");
+        let _ = reserve(&mut run, "A");
+        let frozen = ceiling(1_000_000, 1_000_000, 1_000_000, 4);
+        run.approve_budget(approval("A", frozen.clone(), estimate(0, 0, 0)))
+            .unwrap();
+        for value in 0..8u64 {
+            run.record_budget(record("A", Some(value), Some(value), Some(value)))
+                .unwrap();
+        }
+        assert_eq!(
+            run.record_budget(record("A", Some(9), Some(9), Some(9)))
+                .unwrap_err(),
+            LifecycleError::BUDGET_RECORD_INVALID
+        );
+
+        let _ = reserve(&mut run, "B");
+        run.approve_budget(approval("B", frozen, estimate(0, 0, 0)))
+            .unwrap();
+        run.record_budget(record("B", Some(100), Some(100), Some(100)))
+            .unwrap();
+        assert_eq!(
+            run.record_budget(record("B", Some(99), Some(100), Some(100)))
+                .unwrap_err(),
+            LifecycleError::BUDGET_RECORD_CONTRADICTION
+        );
+        assert_eq!(
+            run.record_budget(record("B", None, Some(100), Some(100)))
+                .unwrap_err(),
+            LifecycleError::BUDGET_RECORD_CONTRADICTION
+        );
+        run.record_budget(record("B", Some(100), Some(101), Some(100)))
+            .unwrap();
+        // Attempt A's latest record contributes 7 and attempt B's contributes 101.
+        assert_eq!(run.budget_status().recorded.input_tokens, 108);
+    }
+
+    #[test]
+    fn budget_fields_are_bounded() {
+        let mut run = fresh("tree-A");
+        let _ = reserve(&mut run, "A");
+        let frozen = ceiling(1_000, 1_000, 1_000, 2);
+        let valid = approval("A", frozen.clone(), estimate(0, 0, 0));
+        let invalid = LifecycleError::BUDGET_APPROVAL_INVALID;
+
+        let mut blank_attempt = valid.clone();
+        blank_attempt.attempt = "  ".into();
+        assert_eq!(
+            run.approve_budget(blank_attempt).unwrap_err(),
+            invalid.clone()
+        );
+        let mut blank_actor = valid.clone();
+        blank_actor.actor.clear();
+        assert_eq!(
+            run.approve_budget(blank_actor).unwrap_err(),
+            invalid.clone()
+        );
+        let mut long_actor = valid.clone();
+        long_actor.actor = "x".repeat(512);
+        assert_eq!(run.approve_budget(long_actor).unwrap_err(), invalid.clone());
+        let mut blank_evidence = valid.clone();
+        blank_evidence.evidence.clear();
+        assert_eq!(
+            run.approve_budget(blank_evidence).unwrap_err(),
+            invalid.clone()
+        );
+        let mut blank_currency = valid.clone();
+        blank_currency.ceiling.currency.clear();
+        assert_eq!(
+            run.approve_budget(blank_currency).unwrap_err(),
+            invalid.clone()
+        );
+        let mut long_currency = valid.clone();
+        long_currency.ceiling.currency = "x".repeat(32);
+        assert_eq!(run.approve_budget(long_currency).unwrap_err(), invalid);
+        let mut unknown_attempt = valid.clone();
+        unknown_attempt.attempt = "Z".into();
+        assert_eq!(
+            run.approve_budget(unknown_attempt).unwrap_err(),
+            LifecycleError::BUDGET_ATTEMPT_UNKNOWN
+        );
+        run.approve_budget(valid).unwrap();
+
+        let invalid = LifecycleError::BUDGET_RECORD_INVALID;
+        let mut blank_attempt = record("  ", Some(1), Some(1), Some(1));
+        blank_attempt.attempt = " ".into();
+        assert_eq!(
+            run.record_budget(blank_attempt).unwrap_err(),
+            invalid.clone()
+        );
+        let mut blank_actor = record("A", Some(1), Some(1), Some(1));
+        blank_actor.actor.clear();
+        assert_eq!(run.record_budget(blank_actor).unwrap_err(), invalid.clone());
+        let mut long_evidence = record("A", Some(1), Some(1), Some(1));
+        long_evidence.evidence = "x".repeat(512);
+        assert_eq!(
+            run.record_budget(long_evidence).unwrap_err(),
+            invalid.clone()
+        );
+        let mut blank_currency = record("A", Some(1), Some(1), Some(1));
+        blank_currency.currency.clear();
+        assert_eq!(
+            run.record_budget(blank_currency).unwrap_err(),
+            invalid.clone()
+        );
+        let mut long_currency = record("A", Some(1), Some(1), Some(1));
+        long_currency.currency = "x".repeat(32);
+        assert_eq!(run.record_budget(long_currency).unwrap_err(), invalid);
+        let mut unknown_attempt = record("Z", Some(1), Some(1), Some(1));
+        assert_eq!(
+            run.record_budget(unknown_attempt.clone()).unwrap_err(),
+            LifecycleError::BUDGET_ATTEMPT_UNKNOWN
+        );
+        unknown_attempt.attempt = "A".into();
+        unknown_attempt.currency = "x".repeat(31);
+        assert_eq!(
+            run.record_budget(unknown_attempt).unwrap_err(),
+            LifecycleError::BUDGET_CURRENCY_MISMATCH
+        );
+
+        // The bound is strictly fewer than 512 bytes, so 511 is accepted.
+        let mut maximal = record("A", Some(1), Some(1), Some(1));
+        maximal.actor = "a".repeat(511);
+        maximal.evidence = "e".repeat(511);
+        run.record_budget(maximal).unwrap();
+    }
+
+    #[test]
+    fn budget_v1_journal_is_refused() {
+        let mut run = fresh("tree-A");
+        let _ = reserve(&mut run, "A");
+        let mut version_one = tampered(&stored(&run));
+        version_one["version"] = json!(1);
+        let version_one: Checkpoint = serde_json::from_value(version_one).unwrap();
+        assert_eq!(version_one.version(), 1);
+        assert_eq!(
+            Run::restore(version_one.clone(), context("tree-A"), ObjectFormat::Sha1)
+                .unwrap_err()
+                .to_string(),
+            "unsupported lifecycle checkpoint version"
+        );
+        assert_eq!(
+            ArchivedRun::replay_readonly(version_one, None, ObjectFormat::Sha1)
+                .unwrap_err()
+                .to_string(),
+            "unsupported lifecycle checkpoint version"
+        );
+    }
+
+    #[test]
+    fn archived_replay_reproduces_budget_status_without_authority() {
+        let mut run = fresh("tree-A");
+        let _ = reserve(&mut run, "A");
+        let frozen = ceiling(10_000, 1_000, 1_000, 2);
+        run.approve_budget(approval("A", frozen, estimate(500, 50, 50)))
+            .unwrap();
+        run.record_budget(record("A", Some(400), Some(40), None))
+            .unwrap();
+        let status = run.budget_status();
+        assert_eq!(status.unknown_attempts, 1);
+
+        let checkpoint = stored(&run);
+        let archived = ArchivedRun::replay_readonly(checkpoint, None, ObjectFormat::Sha1).unwrap();
+        assert_eq!(archived.run().budget_status(), status);
+        assert_eq!(archived.events(), run.events());
+        // `ArchivedRun` only hands out `&Run`; approve_budget and record_budget
+        // require `&mut Run`, so the archive cannot add a budget event.
+        assert_eq!(
+            archived
+                .events()
+                .iter()
+                .filter(|event| matches!(
+                    event.kind,
+                    EventKind::BudgetApproved(_) | EventKind::BudgetRecorded(_)
+                ))
+                .count(),
+            2
+        );
     }
 }

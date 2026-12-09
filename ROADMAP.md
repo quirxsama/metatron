@@ -245,7 +245,10 @@ Release and core-extension ledger for this run:
 | P-D1 | RAZIEL `ses_da3308f78ffedwZD59vUQfmLMA` | Development | Pro MVP decision record, read-only; debited |
 | C1 | MICHAEL `ses_da31bbe51ffe61V73eqOrPkTS4` | Development | CLI extracted to `metatron_cli::run`, behaviour byte-identical; debited |
 | C2 | MICHAEL `ses_da31bbe05ffevBiyZ15gNjkRgY` | Development | Read-only journal accessors plus checkout-free `ArchivedRun::replay_readonly`; debited |
-| C-V1 | RAPHAEL `ses_da313b4e5ffe8cpgLS0uay64V8` | Independent verification | Running against `/tmp/opencode/metatron-c1c2.sha256` |
+| C-V1 | RAPHAEL `ses_da313b4e5ffe8cpgLS0uay64V8` | Independent verification | PASS on both files; four Low notes, none blocking; debited |
+| C3 | MICHAEL `ses_da30d6a8bffeod2UJpuFrSAlPN` | Development | Journal version 2 with the frozen budget event family and the `reserve` gate; debited |
+| C-V2 | RAPHAEL `ses_da3072e01ffeZFbkHBzk1odUDW` | Independent verification (protected) | Running against `/tmp/opencode/metatron-c3.sha256` |
+| C-M1 | Conductor | Milestone | Local commit `10c430b` after the C-V1 pass; no push |
 
 Remaining ceilings for this run are recorded against the grants above; the
 conductor debits a class only when a dispatch reaches a worker effect.
