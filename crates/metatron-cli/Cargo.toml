@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "Local Metatron plan and Git-bound checkpoint entry point"
 
+[lib]
+name = "metatron_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "metatron"
 path = "src/main.rs"
@@ -14,7 +18,7 @@ path = "src/main.rs"
 [dependencies]
 metatron-core = { path = "../metatron-core" }
 metatron-git = { path = "../metatron-git" }
-rustix = { version = "1", features = ["fs", "process"] }
+rustix = { version = "1", features = ["fs", "process", "stdio"] }
 serde_json.workspace = true
 
 [dev-dependencies]

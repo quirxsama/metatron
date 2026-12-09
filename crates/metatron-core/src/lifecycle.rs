@@ -411,8 +411,50 @@ pub struct Checkpoint {
     events: Vec<Event>,
 }
 
+/// Read-only inspection of a stored checkpoint.
+///
+/// These borrows answer what was recorded; they neither validate the journal nor
+/// confer authority. Use [`ArchivedRun::replay_readonly`] to check the journal
+/// against the state machine, and [`Run::restore`] to resume.
+impl Checkpoint {
+    /// The schema version the journal was written with.
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// The run context recorded in the journal. It is the journal's claim about
+    /// its backend and checkout, not an attestation of either.
+    pub fn context(&self) -> &RunContext {
+        &self.context
+    }
+
+    /// The plan the journal was admitted under, before revalidation.
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
+    /// The recorded event journal, in stored order.
+    pub fn events(&self) -> &[Event] {
+        &self.events
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LifecycleError(&'static str);
+
+impl LifecycleError {
+    /// Refusal returned when a live checkout binding is presented to the
+    /// archived replay path.
+    ///
+    /// Archived inspection has no runtime attestation of a backend or checkout
+    /// to compare the journal against, so it cannot verify that binding and does
+    /// not claim to. A caller that holds one resumes through [`Run::restore`],
+    /// which verifies it and applies the recovery fence; accepting the
+    /// observation here would either skip the comparison or hand out resumed
+    /// authority from a read-only entry point.
+    pub const LIVE_CHECKOUT_UNVERIFIED: Self =
+        Self("archived replay cannot verify the live checkout binding");
+}
 
 impl fmt::Display for LifecycleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -604,15 +646,34 @@ impl Run {
         observed: RunContext,
         object_format: ObjectFormat,
     ) -> Result<Self> {
+        let Checkpoint {
+            version,
+            context,
+            plan,
+            events,
+        } = checkpoint;
         require(
-            checkpoint.version == CHECKPOINT_VERSION,
+            version == CHECKPOINT_VERSION,
             "unsupported lifecycle checkpoint version",
         )?;
-        require(checkpoint.context == observed, "recovery context mismatch")?;
-        let plan = ValidatedPlan::new(checkpoint.plan)
-            .map_err(|_| LifecycleError("invalid checkpoint plan"))?;
-        let mut run = Self::new(plan, observed, object_format)?;
-        for event in checkpoint.events {
+        require(context == observed, "recovery context mismatch")?;
+        Self::rebuild(context, plan, events, object_format)
+    }
+
+    /// Rebuild the state machine from the journal alone. The caller has already
+    /// checked the version and, on the resumable path, the attested context.
+    /// Nothing here may append an event: the journal is the only input, and the
+    /// recovery fence belongs to [`Self::restore`].
+    fn rebuild(
+        context: RunContext,
+        plan: Plan,
+        events: Vec<Event>,
+        object_format: ObjectFormat,
+    ) -> Result<Self> {
+        let plan =
+            ValidatedPlan::new(plan).map_err(|_| LifecycleError("invalid checkpoint plan"))?;
+        let mut run = Self::new(plan, context, object_format)?;
+        for event in events {
             run.record(event)?;
         }
         Ok(run)
@@ -723,6 +784,11 @@ impl Run {
     /// The Git object format bound at creation.
     pub fn object_format(&self) -> ObjectFormat {
         self.object_format
+    }
+
+    /// The run context this run was created or replayed with.
+    pub fn context(&self) -> &RunContext {
+        &self.context
     }
 
     /// The next batch under the shared plan scheduler and current run policy.
@@ -1336,6 +1402,82 @@ impl Run {
     }
 }
 
+/// A stored journal replayed for inspection, without a live checkout.
+///
+/// [`Run::restore`] resumes, so it needs a runtime-attested [`RunContext`] to
+/// compare against the journal and appends a recovery fence for every attempt
+/// the journal left open. Reading an archived run has neither: no checkout is
+/// bound and no session will supervise the run, so appending a fence would fork
+/// the journal from the state it records.
+///
+/// This value therefore replays the journal into the same state machine and
+/// hands out shared borrows only. It is not `Clone`, it does not implement
+/// `Deref`/`DerefMut`, and no method returns a `&mut Run` or an owned `Run`, so
+/// [`Run::reserve`], [`Run::apply_trusted`], [`Run::report`] and the recovery
+/// fence stay unreachable. Inspecting an archive grants no authority to the
+/// run it describes.
+#[derive(Debug)]
+pub struct ArchivedRun {
+    run: Run,
+}
+
+impl ArchivedRun {
+    /// Replay `checkpoint` without binding a live checkout.
+    ///
+    /// `observed` is the runtime's attestation of the backend and checkout. Pass
+    /// `None` when the run is archived and nothing is bound: the recorded
+    /// context is then reported as the journal's claim.
+    ///
+    /// `Some` is refused with [`LifecycleError::LIVE_CHECKOUT_UNVERIFIED`]. A
+    /// caller holding a live attestation must resume through [`Run::restore`],
+    /// which verifies it. Ignoring it here would silently skip that check, and
+    /// honouring it would hand out resumed authority from a read-only path.
+    ///
+    /// `object_format` must be the archived repository's Git object format. It
+    /// is not part of a version-1 checkpoint, so it cannot be recovered from the
+    /// journal; every recorded fingerprint is re-checked against it exactly as
+    /// [`Run::restore`] does. Journal validation is otherwise identical and
+    /// fails closed with the same [`LifecycleError`], and no recovery fence is
+    /// appended.
+    pub fn replay_readonly(
+        checkpoint: Checkpoint,
+        observed: Option<&RunContext>,
+        object_format: ObjectFormat,
+    ) -> Result<Self> {
+        if observed.is_some() {
+            return Err(LifecycleError::LIVE_CHECKOUT_UNVERIFIED);
+        }
+        let Checkpoint {
+            version,
+            context,
+            plan,
+            events,
+        } = checkpoint;
+        require(
+            version == CHECKPOINT_VERSION,
+            "unsupported lifecycle checkpoint version",
+        )?;
+        Ok(Self {
+            run: Run::rebuild(context, plan, events, object_format)?,
+        })
+    }
+
+    /// The recorded run context, as claimed by the journal.
+    pub fn context(&self) -> &RunContext {
+        self.run.context()
+    }
+
+    /// The stored journal, unchanged and without a recovery fence.
+    pub fn events(&self) -> &[Event] {
+        self.run.events()
+    }
+
+    /// The replayed run, readable and never mutable through this handle.
+    pub fn run(&self) -> &Run {
+        &self.run
+    }
+}
+
 fn completed(attempt: &OpenAttempt) -> bool {
     matches!(
         attempt.terminal,
@@ -1392,5 +1534,298 @@ fn require(condition: bool, message: &'static str) -> Result<()> {
         Ok(())
     } else {
         Err(LifecycleError(message))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    const PLAN: &str = r#"{
+      "mode": "Standard", "run_id": "run-1", "max_parallel": 2, "max_dispatches": 6,
+      "tasks": [
+        {"id": "A", "role": "FORGE", "archangel": "MICHAEL", "goal": "Implement A",
+         "depends_on": [], "reads": [], "writes": ["a"], "checks": ["test"],
+         "skills": [], "approvals": []},
+        {"id": "B", "role": "FORGE", "archangel": "MICHAEL", "goal": "Implement B",
+         "depends_on": [], "reads": [], "writes": ["b"], "checks": ["test"],
+         "skills": [], "approvals": []},
+        {"id": "C", "role": "FORGE", "archangel": "MICHAEL", "goal": "Implement C",
+         "depends_on": [], "reads": [], "writes": ["c"], "checks": ["test"],
+         "skills": [], "approvals": []}
+      ]
+    }"#;
+
+    fn context(worktree: &str) -> RunContext {
+        RunContext {
+            run_id: "run-1".into(),
+            backend: "backend-1".into(),
+            worktree: worktree.into(),
+        }
+    }
+
+    fn fresh(worktree: &str) -> Run {
+        Run::new(
+            ValidatedPlan::parse(PLAN).unwrap(),
+            context(worktree),
+            ObjectFormat::Sha1,
+        )
+        .unwrap()
+    }
+
+    fn worker(handle: &str) -> WorkerIdentity {
+        WorkerIdentity {
+            handle: handle.into(),
+            actor: format!("actor-{handle}"),
+        }
+    }
+
+    fn reserve(run: &mut Run, task: &str) -> Reservation {
+        let reservation = run.reserve(task).unwrap();
+        run.apply_trusted(TrustedAction::ReservationPersisted(reservation.clone()))
+            .unwrap();
+        reservation
+    }
+
+    fn bind(run: &mut Run, reservation: &Reservation, handle: &str) -> WorkerIdentity {
+        let worker = worker(handle);
+        run.apply_trusted(TrustedAction::Bind {
+            attempt: reservation.attempt.clone(),
+            worker: worker.clone(),
+        })
+        .unwrap();
+        worker
+    }
+
+    fn complete(run: &mut Run, reservation: &Reservation, handle: &str) {
+        let worker = worker(handle);
+        run.report(
+            &worker,
+            WorkerReport {
+                attempt: reservation.attempt.clone(),
+                worker: worker.clone(),
+                artifact: "candidate".into(),
+                usage: Usage::Unknown,
+            },
+        )
+        .unwrap();
+        run.apply_trusted(TrustedAction::Terminal {
+            attempt: reservation.attempt.clone(),
+            observation: TerminalObservation::Worker {
+                worker,
+                outcome: WorkerExit::Completed,
+            },
+        })
+        .unwrap();
+    }
+
+    fn deliverable() -> ArtifactFingerprint {
+        ArtifactFingerprint::parse_bound(&"a".repeat(40), ObjectFormat::Sha1).unwrap()
+    }
+
+    fn integrate(run: &mut Run, reservation: &Reservation) {
+        run.apply_trusted(TrustedAction::Integrate(Integration {
+            attempt: reservation.attempt.clone(),
+            candidate: "candidate".into(),
+            artifact: deliverable(),
+            integrator: "integrator".into(),
+            evidence: "scope-inspection".into(),
+        }))
+        .unwrap();
+    }
+
+    fn verify(run: &mut Run, reservation: &Reservation) {
+        let artifact = deliverable();
+        run.apply_trusted(TrustedAction::Verify(Verification {
+            attempt: reservation.attempt.clone(),
+            checks: vec![CheckObservation {
+                attempt: reservation.attempt.clone(),
+                artifact: artifact.clone(),
+                name: "test".into(),
+                runner: "check-runner".into(),
+                outcome: CheckOutcome::Passed,
+                evidence: "check-output".into(),
+            }],
+            review: ReviewObservation {
+                attempt: reservation.attempt.clone(),
+                artifact,
+                reviewer: "reviewer".into(),
+                role: Role::Sentinel,
+                outcome: ReviewOutcome::Accepted,
+                evidence: "review-findings".into(),
+            },
+        }))
+        .unwrap();
+    }
+
+    /// A journal whose recorded checkout no longer exists: `A` fully verified,
+    /// `B` reserved and bound but not terminal, `C` still ready.
+    fn archived_journal(worktree: &str) -> Run {
+        let mut run = fresh(worktree);
+        let a = reserve(&mut run, "A");
+        bind(&mut run, &a, "handle-A");
+        complete(&mut run, &a, "handle-A");
+        integrate(&mut run, &a);
+        verify(&mut run, &a);
+        let b = reserve(&mut run, "B");
+        bind(&mut run, &b, "handle-B");
+        run
+    }
+
+    fn stored(run: &Run) -> Checkpoint {
+        serde_json::from_str(&serde_json::to_string(&run.checkpoint()).unwrap()).unwrap()
+    }
+
+    fn tampered(checkpoint: &Checkpoint) -> Value {
+        serde_json::to_value(checkpoint).unwrap()
+    }
+
+    #[test]
+    fn archived_replay_reproduces_state_after_the_checkout_is_gone() {
+        let checkout = tempfile::tempdir().unwrap();
+        let worktree = checkout.path().to_str().unwrap().to_owned();
+        let run = archived_journal(&worktree);
+        assert_eq!(run.state("A").unwrap(), TaskState::Verified);
+        assert_eq!(run.state("B").unwrap(), TaskState::Running);
+        let checkpoint = stored(&run);
+        let events = run.events().to_vec();
+        let dispatches = run.dispatches();
+        let ready: Vec<String> = run.ready().into_iter().map(str::to_owned).collect();
+        assert_eq!(ready, vec!["C".to_owned()]);
+        assert_eq!(dispatches, 2);
+        drop(run);
+
+        checkout.close().unwrap();
+        assert!(
+            !Path::new(&worktree).exists(),
+            "the bound checkout directory is gone"
+        );
+
+        // The read-only accessors describe the stored journal without a run.
+        assert_eq!(checkpoint.version(), CHECKPOINT_VERSION);
+        assert_eq!(checkpoint.context(), &context(&worktree));
+        assert_eq!(checkpoint.plan().run_id.as_deref(), Some("run-1"));
+        assert_eq!(checkpoint.plan().tasks.len(), 3);
+        assert_eq!(checkpoint.events(), events.as_slice());
+
+        let archived =
+            ArchivedRun::replay_readonly(checkpoint.clone(), None, ObjectFormat::Sha1).unwrap();
+        assert_eq!(archived.context(), &context(&worktree));
+        assert_eq!(archived.events(), events.as_slice());
+        assert_eq!(archived.run().run_state(), RunState::Running);
+        assert_eq!(archived.run().state("A").unwrap(), TaskState::Verified);
+        assert_eq!(archived.run().state("B").unwrap(), TaskState::Running);
+        assert_eq!(archived.run().dispatches(), dispatches);
+        assert_eq!(archived.run().ready(), vec!["C"]);
+
+        // Resuming the same journal requires the attested context and fences the
+        // open attempt; the archive reports the stored journal unchanged.
+        let resumed = Run::restore(checkpoint, context(&worktree), ObjectFormat::Sha1).unwrap();
+        assert_eq!(resumed.events().len(), events.len() + 1);
+        assert!(matches!(
+            resumed.events().last().unwrap().kind,
+            EventKind::RecoveryStarted
+        ));
+        assert_eq!(resumed.unreconciled().len(), 1);
+        assert_eq!(archived.events().len(), events.len());
+        assert!(archived.run().unreconciled().is_empty());
+    }
+
+    #[test]
+    fn archived_replay_refuses_a_journal_the_state_machine_rejects() {
+        let mut run = fresh("tree-A");
+        let _ = reserve(&mut run, "A");
+        let checkpoint = stored(&run);
+        let observed = context("tree-A");
+
+        // Corrupted order: the second event claims a later slot.
+        let mut out_of_order = tampered(&checkpoint);
+        out_of_order["events"][1]["sequence"] = json!(7);
+        let out_of_order: Checkpoint = serde_json::from_value(out_of_order).unwrap();
+        let archived = ArchivedRun::replay_readonly(out_of_order.clone(), None, ObjectFormat::Sha1)
+            .unwrap_err();
+        let restored =
+            Run::restore(out_of_order, observed.clone(), ObjectFormat::Sha1).unwrap_err();
+        assert_eq!(archived.to_string(), "out-of-order event");
+        assert_eq!(archived.to_string(), restored.to_string());
+
+        // Unknown event: the journal names an attempt it never opened.
+        let mut unknown = tampered(&checkpoint);
+        let events = unknown["events"].as_array_mut().unwrap();
+        let sequence = events.len() as u64 + 1;
+        events.push(json!({
+            "sequence": sequence,
+            "kind": {"trusted": {"bind": {
+                "attempt": {"run_id": "run-1", "task": "A", "number": 9},
+                "worker": {"handle": "handle-A", "actor": "actor-A"}
+            }}}
+        }));
+        let unknown: Checkpoint = serde_json::from_value(unknown).unwrap();
+        let archived =
+            ArchivedRun::replay_readonly(unknown.clone(), None, ObjectFormat::Sha1).unwrap_err();
+        let restored = Run::restore(unknown, observed, ObjectFormat::Sha1).unwrap_err();
+        assert_eq!(archived.to_string(), "unknown or closed attempt");
+        assert_eq!(archived.to_string(), restored.to_string());
+    }
+
+    #[test]
+    fn archived_replay_refuses_an_unsupported_checkpoint_version() {
+        let mut run = fresh("tree-A");
+        let _ = reserve(&mut run, "A");
+        let mut future = tampered(&stored(&run));
+        future["version"] = json!(CHECKPOINT_VERSION + 1);
+        let future: Checkpoint = serde_json::from_value(future).unwrap();
+        assert_eq!(future.version(), CHECKPOINT_VERSION + 1);
+
+        let archived =
+            ArchivedRun::replay_readonly(future.clone(), None, ObjectFormat::Sha1).unwrap_err();
+        let restored = Run::restore(future, context("tree-A"), ObjectFormat::Sha1).unwrap_err();
+        assert_eq!(
+            archived.to_string(),
+            "unsupported lifecycle checkpoint version"
+        );
+        assert_eq!(archived.to_string(), restored.to_string());
+    }
+
+    #[test]
+    fn archived_replay_grants_no_dispatch_or_reservation_authority() {
+        let checkpoint = stored(&fresh("tree-A"));
+        assert_eq!(checkpoint.events().len(), 0);
+
+        // The stored state alone says work is available.
+        let archived =
+            ArchivedRun::replay_readonly(checkpoint.clone(), None, ObjectFormat::Sha1).unwrap();
+        assert_eq!(archived.run().ready(), vec!["A", "B"]);
+        assert_eq!(archived.run().dispatches(), 0);
+
+        // A live checkout binding is refused, not silently skipped: the archive
+        // can never claim the attestation that would authorise dispatch.
+        let error = ArchivedRun::replay_readonly(
+            checkpoint.clone(),
+            Some(&context("tree-A")),
+            ObjectFormat::Sha1,
+        )
+        .unwrap_err();
+        assert_eq!(error, LifecycleError::LIVE_CHECKOUT_UNVERIFIED);
+
+        // Authority comes only from the resumable path, on a separate value.
+        let mut live = Run::restore(checkpoint, context("tree-A"), ObjectFormat::Sha1).unwrap();
+        assert_eq!(live.events().len(), archived.events().len());
+        assert_eq!(live.ready(), vec!["A", "B"]);
+        let reservation = live.reserve("A").unwrap();
+        assert_eq!(reservation.attempt.number, 1);
+        assert_eq!(live.dispatches(), 1);
+
+        // The archive holds its own replay: it never dispatched and never
+        // reserved. Its `&Run` exposes no mutation, so this stays true for the
+        // lifetime of the value.
+        assert_eq!(archived.run().dispatches(), 0);
+        assert_eq!(archived.events().len(), 0);
+        assert_eq!(archived.run().ready(), vec!["A", "B"]);
+        assert_eq!(archived.run().occupied_slots(), 0);
     }
 }

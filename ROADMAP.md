@@ -232,6 +232,24 @@ Release gates for this run, in order:
 Budget grants never bypass these gates. Any change to a reviewed digest
 invalidates the review it was pinned to.
 
+Release and core-extension ledger for this run:
+
+| Attempt | Task | Class | Disposition |
+|---|---|---|---|
+| RC-D1 | MICHAEL `ses_da3323e5effeuNT2hZoa4Gn10L` | Development | Delivered the six-file release candidate (observer pre-check, status table, CHANGELOG, `scripts/release.sh`, `docs/RELEASE.md`); debited |
+| RC-V1 | RAPHAEL `ses_da32c3e24ffeLAlvsXCirIw612` | Independent verification | PASS with six Low findings; debited |
+| RC-R1 | MICHAEL `ses_da32571feffeYNzHq3cB03zHGu` | Remediation | Closed all six; debited, one protected slot earmarked |
+| RC-V2 | RAPHAEL `ses_da32262b3ffeG1OF9NdRhKPAIu` | Independent verification (protected) | PASS plus one new Low on `awk -v` prefix escaping; debited |
+| RC-F1 | Conductor | Remediation | One-line `ENVIRON` prefix fix with a targeted `release.sh` matrix; debited |
+| RC-V2b | RAPHAEL `ses_da32262b3ffeG1OF9NdRhKPAIu` | Independent verification (protected follow-up) | PASS, finding closed; debited |
+| P-D1 | RAZIEL `ses_da3308f78ffedwZD59vUQfmLMA` | Development | Pro MVP decision record, read-only; debited |
+| C1 | MICHAEL `ses_da31bbe51ffe61V73eqOrPkTS4` | Development | CLI extracted to `metatron_cli::run`, behaviour byte-identical; debited |
+| C2 | MICHAEL `ses_da31bbe05ffevBiyZ15gNjkRgY` | Development | Read-only journal accessors plus checkout-free `ArchivedRun::replay_readonly`; debited |
+| C-V1 | RAPHAEL `ses_da313b4e5ffe8cpgLS0uay64V8` | Independent verification | Running against `/tmp/opencode/metatron-c1c2.sha256` |
+
+Remaining ceilings for this run are recorded against the grants above; the
+conductor debits a class only when a dispatch reaches a worker effect.
+
 ## Pro MVP decision (RAZIEL D1, `ses_da3308f78ffedwZD59vUQfmLMA`)
 
 Pro 4.0 is a local project ledger, not a scheduler fork: **cost/token budget
