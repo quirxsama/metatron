@@ -1,0 +1,15 @@
+[package]
+name = "metatron-host-opencode"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Blocking OpenCode v2 host client for Metatron"
+
+[dependencies]
+metatron-core = { path = "../metatron-core" }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11.2"
+ureq.workspace = true
