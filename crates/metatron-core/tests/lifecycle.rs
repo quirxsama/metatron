@@ -19,7 +19,7 @@ fn run(parallel: usize, budget: usize, approvals: &[&str], tasks: Vec<Value>) ->
         .to_string(),
     )
     .unwrap();
-    Run::new(plan, context()).unwrap()
+    Run::new(plan, context(), ObjectFormat::Sha1).unwrap()
 }
 
 fn context() -> RunContext {
@@ -363,7 +363,12 @@ fn negative_observations_survive_restore_without_unlocking_dependents() {
             EventKind::Trusted(TrustedAction::Verify(observed))
         );
         let wire = serde_json::to_string(&run.checkpoint()).unwrap();
-        let mut restored = Run::restore(serde_json::from_str(&wire).unwrap(), context()).unwrap();
+        let mut restored = Run::restore(
+            serde_json::from_str(&wire).unwrap(),
+            context(),
+            ObjectFormat::Sha1,
+        )
+        .unwrap();
         assert_eq!(restored.events().last(), Some(event));
         assert_eq!(restored.state("A").unwrap(), TaskState::Integrated);
         assert!(restored.reserve("B").is_err());
@@ -442,11 +447,30 @@ fn recovery_replays_validation_and_reconciles_before_redispatch() {
     let wire = serde_json::to_string(&run.checkpoint()).unwrap();
     let mut tampered: Value = serde_json::from_str(&wire).unwrap();
     tampered["events"][0]["sequence"] = json!(2);
-    assert!(Run::restore(serde_json::from_value(tampered).unwrap(), context()).is_err());
+    assert!(
+        Run::restore(
+            serde_json::from_value(tampered).unwrap(),
+            context(),
+            ObjectFormat::Sha1
+        )
+        .is_err()
+    );
     let mut wrong_context = context();
     wrong_context.backend = "other".into();
-    assert!(Run::restore(serde_json::from_str(&wire).unwrap(), wrong_context).is_err());
-    let mut restored = Run::restore(serde_json::from_str(&wire).unwrap(), context()).unwrap();
+    assert!(
+        Run::restore(
+            serde_json::from_str(&wire).unwrap(),
+            wrong_context,
+            ObjectFormat::Sha1,
+        )
+        .is_err()
+    );
+    let mut restored = Run::restore(
+        serde_json::from_str(&wire).unwrap(),
+        context(),
+        ObjectFormat::Sha1,
+    )
+    .unwrap();
     assert!(restored.reserve("B").is_err());
     let observation = |handle| TrustedAction::ReconcileActive {
         attempt: a.attempt.clone(),
@@ -471,7 +495,7 @@ fn recovery_adopts_a_confirmed_worker_after_the_commit_before_bind_crash_window(
     persist(&mut run, &a);
     apply(&mut run, bind(&a, "worker-A"));
 
-    let mut recovered = Run::restore(durable, context()).unwrap();
+    let mut recovered = Run::restore(durable, context(), ObjectFormat::Sha1).unwrap();
     assert_eq!(recovered.ready(), Vec::<&str>::new());
     assert_eq!(recovered.dispatches(), 1);
     assert!(recovered.reserve("A").is_err());

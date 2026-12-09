@@ -4,3 +4,4 @@ pub mod lifecycle;
 pub mod plan;
 pub mod runtime;
 pub mod store;
+pub mod worktree;

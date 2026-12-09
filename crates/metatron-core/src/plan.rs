@@ -10,7 +10,180 @@ const PLAN_VERSION: u64 = 2;
 const MAX_PLAN_BYTES: usize = 256 * 1024;
 const MAX_SCOPES_PER_PLAN: usize = 512;
 const MAX_SCOPES_PER_TASK: usize = 64;
-const MAX_SCOPE_BYTES: usize = 1024;
+/// Maximum byte length of one declared read/write scope.
+pub const MAX_SCOPE_BYTES: usize = 1024;
+
+/// Why a declared read or write scope is not a literal repository-relative path.
+///
+/// This is planning-time lexical validation only. Real enforcement is a separate
+/// filesystem and Git check performed by the runtime against a bound project
+/// root: links, case/Unicode aliases, renames and directory-vs-file ambiguity
+/// cannot be decided from the scope text. See [`crate::worktree`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScopeError {
+    /// The scope is an empty string.
+    Empty,
+    /// The scope exceeds [`MAX_SCOPE_BYTES`] UTF-8 bytes.
+    TooLong,
+    /// The scope starts with `/` or `\`.
+    Absolute,
+    /// The scope starts with a Windows drive prefix such as `C:`.
+    DriveLetter,
+    /// The scope starts with Git pathspec magic (`:` or `:(...)`).
+    PathspecMagic,
+    /// The scope starts with `!`, which Git pathspecs read as a negation.
+    Negation,
+    /// The scope starts with `^`, which Git pathspecs read as an exclusion.
+    Exclusion,
+    /// The scope ends with `/`, which could denote a directory rather than a file.
+    TrailingSeparator,
+    /// The scope contains `//` or another empty path component.
+    EmptyComponent,
+    /// The scope is `.`, the whole repository.
+    DotOnly,
+    /// The scope contains a `.` component.
+    DotComponent,
+    /// The scope contains a `..` component; lexical normalization is never applied.
+    ParentTraversal,
+    /// The scope contains a NUL byte.
+    Nul,
+    /// The scope contains an ASCII control character.
+    Control,
+    /// The scope contains a non-ASCII character.
+    NonAscii,
+    /// The scope contains Git glob syntax (`*`, `?`, `[`, `]`).
+    Glob,
+    /// The scope contains a character that is not portable across supported hosts.
+    ReservedCharacter,
+    /// A component starts with a space.
+    LeadingSpace,
+    /// A component ends with a space or a dot.
+    TrailingSpaceOrDot,
+    /// A component names Git metadata (`.git`).
+    GitMetadata,
+    /// A component is a reserved DOS device name, with or without an extension.
+    ReservedName,
+}
+
+impl fmt::Display for ScopeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Empty => "scope is empty",
+            Self::TooLong => "scope is too long",
+            Self::Absolute => "scope is absolute",
+            Self::DriveLetter => "scope starts with a drive letter",
+            Self::PathspecMagic => "scope uses Git pathspec magic",
+            Self::Negation => "scope uses Git pathspec negation",
+            Self::Exclusion => "scope uses Git pathspec exclusion",
+            Self::TrailingSeparator => "scope has a trailing separator",
+            Self::EmptyComponent => "scope has an empty component",
+            Self::DotOnly => "scope is the repository root",
+            Self::DotComponent => "scope contains a '.' component",
+            Self::ParentTraversal => "scope contains a '..' component",
+            Self::Nul => "scope contains NUL",
+            Self::Control => "scope contains a control character",
+            Self::NonAscii => "scope contains a non-ASCII character",
+            Self::Glob => "scope contains glob syntax",
+            Self::ReservedCharacter => "scope contains a reserved character",
+            Self::LeadingSpace => "a scope component starts with a space",
+            Self::TrailingSpaceOrDot => "a scope component ends with a space or dot",
+            Self::GitMetadata => "scope names Git metadata",
+            Self::ReservedName => "a scope component is a reserved device name",
+        })
+    }
+}
+
+impl std::error::Error for ScopeError {}
+
+/// Validates one declared scope as a literal repository-relative POSIX path.
+///
+/// This is planning-time lexical validation only; the scheduler compares scope
+/// text. It does not resolve the path, follow links, inspect case sensitivity or
+/// ask Git what the pathspec means. Real enforcement is a separate filesystem
+/// and Git check against a bound project root, and inspection is not
+/// confinement. A trailing separator is rejected because it could denote a
+/// directory; an ordinary directory scope without one (such as `src`) remains
+/// accepted, so the runtime must still decide file-versus-directory policy.
+pub fn validate_scope(path: &str) -> Result<(), ScopeError> {
+    let bytes = path.as_bytes();
+    if bytes.is_empty() {
+        return Err(ScopeError::Empty);
+    }
+    if bytes.len() > MAX_SCOPE_BYTES {
+        return Err(ScopeError::TooLong);
+    }
+    if bytes[0] == b'/' || bytes[0] == b'\\' {
+        return Err(ScopeError::Absolute);
+    }
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(ScopeError::DriveLetter);
+    }
+    match bytes[0] {
+        b':' => return Err(ScopeError::PathspecMagic),
+        b'!' => return Err(ScopeError::Negation),
+        b'^' => return Err(ScopeError::Exclusion),
+        _ => {}
+    }
+    if bytes[bytes.len() - 1] == b'/' {
+        return Err(ScopeError::TrailingSeparator);
+    }
+    for &byte in bytes {
+        match byte {
+            0 => return Err(ScopeError::Nul),
+            b'*' | b'?' | b'[' | b']' => return Err(ScopeError::Glob),
+            b'\\' | b'<' | b'>' | b'|' | b'"' | b'~' | b':' => {
+                return Err(ScopeError::ReservedCharacter);
+            }
+            byte if byte.is_ascii_control() => return Err(ScopeError::Control),
+            byte if !byte.is_ascii() => return Err(ScopeError::NonAscii),
+            _ => {}
+        }
+    }
+    if path == "." {
+        return Err(ScopeError::DotOnly);
+    }
+    for part in path.split('/') {
+        if part.is_empty() {
+            return Err(ScopeError::EmptyComponent);
+        }
+        if part == "." {
+            return Err(ScopeError::DotComponent);
+        }
+        if part == ".." {
+            return Err(ScopeError::ParentTraversal);
+        }
+        if part.starts_with(' ') {
+            return Err(ScopeError::LeadingSpace);
+        }
+        if part.ends_with([' ', '.']) {
+            return Err(ScopeError::TrailingSpaceOrDot);
+        }
+        if part.eq_ignore_ascii_case(".git") {
+            return Err(ScopeError::GitMetadata);
+        }
+        if reserved_name(part) {
+            return Err(ScopeError::ReservedName);
+        }
+    }
+    Ok(())
+}
+
+fn reserved_name(part: &str) -> bool {
+    // DOS device names remain reserved with extensions (and spaces before them).
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || matches!(
+        stem.as_bytes(),
+        [b'C', b'O', b'M', b'0'..=b'9'] | [b'L', b'P', b'T', b'0'..=b'9']
+    )
+}
 
 /// Native v2 wire data. Deserialize requires an explicit version; use
 /// [`ValidatedPlan::parse`] for legacy import and [`ValidatedPlan::new`] to validate
@@ -361,20 +534,15 @@ fn validate_size(plan: &Plan) -> Result<(), PlanError> {
 }
 
 fn conflicts(a: &Task, b: &Task) -> bool {
-    a.writes
-        .iter()
-        .any(|x| b.writes.iter().chain(&b.reads).any(|y| overlaps(x, y)))
-        || b.writes
+    a.writes.iter().any(|x| {
+        b.writes
             .iter()
-            .any(|x| a.reads.iter().any(|y| overlaps(x, y)))
-}
-
-fn overlaps(a: &str, b: &str) -> bool {
-    a == "."
-        || b == "."
-        || a.split('/')
-            .zip(b.split('/'))
-            .all(|(x, y)| x.eq_ignore_ascii_case(y))
+            .chain(&b.reads)
+            .any(|y| scopes_overlap(x, y))
+    }) || b
+        .writes
+        .iter()
+        .any(|x| a.reads.iter().any(|y| scopes_overlap(x, y)))
 }
 
 fn graph_priority(tasks: &[Task]) -> Result<Vec<usize>, PlanError> {
@@ -468,9 +636,14 @@ fn validate_task(task: &Task) -> Result<(), PlanError> {
     }
     for (name, scopes) in [("reads", &task.reads), ("writes", &task.writes)] {
         for path in scopes {
-            if !(name == "reads" && path == "." || valid_scope(path)) {
-                return Err(invalid(&format!("{name} contains unsafe scope {path:?}")));
+            // `reads: ["."]` is the explicit whole-repository read scope. It is the
+            // only place the scheduler's root sentinel is admitted.
+            if name == "reads" && path == "." {
+                continue;
             }
+            validate_scope(path).map_err(|error| {
+                invalid(&format!("{name} contains unsafe scope {path:?}: {error}"))
+            })?;
         }
     }
     match task.role {
@@ -485,36 +658,18 @@ fn validate_task(task: &Task) -> Result<(), PlanError> {
     }
 }
 
-fn valid_scope(path: &str) -> bool {
-    if path
-        .bytes()
-        .any(|c| !c.is_ascii() || c.is_ascii_control() || b"\\*?[]:<>|\"~".contains(&c))
-    {
-        return false;
-    }
-    path.split('/').all(|part| {
-        if part.is_empty()
-            || part.starts_with(' ')
-            || part.ends_with([' ', '.'])
-            || part.eq_ignore_ascii_case(".git")
-        {
-            return false;
-        }
-        // DOS device names remain reserved with extensions (and spaces before them).
-        let stem = part
-            .split('.')
-            .next()
-            .unwrap_or_default()
-            .trim_end()
-            .to_ascii_uppercase();
-        !matches!(
-            stem.as_str(),
-            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-        ) && !matches!(
-            stem.as_bytes(),
-            [b'C', b'O', b'M', b'0'..=b'9'] | [b'L', b'P', b'T', b'0'..=b'9']
-        )
-    })
+/// Lexical read/write overlap used by the scheduler.
+///
+/// Two scopes overlap when their `/`-separated components are equal
+/// case-insensitively up to the shorter path, or when either is `.`. This is a
+/// scheduling contract for declared text, not a filesystem check: it does not
+/// resolve links, symlinks, renames, or case-sensitive lookup.
+pub(crate) fn scopes_overlap(a: &str, b: &str) -> bool {
+    a == "."
+        || b == "."
+        || a.split('/')
+            .zip(b.split('/'))
+            .all(|(x, y)| x.eq_ignore_ascii_case(y))
 }
 
 fn nonblank_unique(items: &[String]) -> bool {

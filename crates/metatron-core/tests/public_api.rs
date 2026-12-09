@@ -4,9 +4,9 @@
 
 use metatron_core::{
     lifecycle::{
-        ArtifactFingerprint, CheckObservation, CheckOutcome, Integration, ReviewObservation,
-        ReviewOutcome, RunContext, TaskState, TerminalObservation, TrustedAction, Usage,
-        Verification, WorkerExit, WorkerIdentity, WorkerReport,
+        ArtifactFingerprint, CheckObservation, CheckOutcome, Integration, ObjectFormat,
+        ReviewObservation, ReviewOutcome, RunContext, TaskState, TerminalObservation,
+        TrustedAction, Usage, Verification, WorkerExit, WorkerIdentity, WorkerReport,
     },
     plan::{Role, ValidatedPlan},
     runtime::{Attestation, AuthenticatedReport, Runtime},
@@ -32,7 +32,7 @@ fn runtime(directory: &tempfile::TempDir) -> Runtime {
         }"#,
     )
     .unwrap();
-    Runtime::create(store, plan, context).unwrap()
+    Runtime::create(store, plan, context, ObjectFormat::Sha1).unwrap()
 }
 
 #[test]

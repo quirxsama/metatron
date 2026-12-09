@@ -4,7 +4,8 @@ use std::{fmt, io};
 
 use crate::{
     lifecycle::{
-        Checkpoint, EventKind, LifecycleError, Reservation, Run, RunContext, RunState,
+        Checkpoint, EventKind, LifecycleError, MAX_RELEASE_PATH_LIST_BYTES,
+        MAX_SETTLEMENT_PATH_LIST_BYTES, ObjectFormat, Reservation, Run, RunContext, RunState,
         TerminalObservation, TrustedAction, Verification, WorkerIdentity, WorkerReport,
     },
     plan::ValidatedPlan,
@@ -121,30 +122,35 @@ impl AuthenticatedReport {
 pub struct Runtime {
     store: CheckpointStore,
     context: RunContext,
+    object_format: ObjectFormat,
     acknowledged: Option<Checkpoint>,
 }
 
 impl Runtime {
     /// The directory must already be privately and durably provisioned as
-    /// required by [`CheckpointStore`].
+    /// required by [`CheckpointStore`]. `object_format` is attested from the
+    /// selected checkout and is mandatory for the run's lifetime.
     pub fn create(
         store: CheckpointStore,
         plan: ValidatedPlan,
         context: RunContext,
+        object_format: ObjectFormat,
     ) -> Result<Self> {
         bounded(&[&context.run_id])?;
-        let run = Run::new(plan, context.clone())?;
+        let run = Run::new(plan, context.clone(), object_format)?;
         let checkpoint = run.checkpoint();
         check_capacity(&checkpoint, &run)?;
         store.create(&checkpoint)?;
-        Ok(Self::open(store, context))
+        Ok(Self::open(store, context, object_format))
     }
 
     /// Open a fresh session; it has no authority inherited from a prior session.
-    pub fn open(store: CheckpointStore, context: RunContext) -> Self {
+    /// `object_format` must match the checkout the caller revalidated.
+    pub fn open(store: CheckpointStore, context: RunContext, object_format: ObjectFormat) -> Self {
         Self {
             store,
             context,
+            object_format,
             acknowledged: None,
         }
     }
@@ -193,7 +199,7 @@ impl Runtime {
     fn replay(&self, checkpoint: Checkpoint) -> Result<Snapshot> {
         bounded(&[&self.context.run_id])?;
         let exact_live = self.acknowledged.as_ref() == Some(&checkpoint);
-        let mut run = Run::replay(checkpoint.clone(), self.context.clone())?;
+        let mut run = Run::replay(checkpoint.clone(), self.context.clone(), self.object_format)?;
         let revision = revision(&run);
         for event in run.events() {
             if let EventKind::Trusted(action) = &event.kind {
@@ -315,6 +321,7 @@ fn check_action(action: &TrustedAction) -> Result<()> {
             check_verification(verification)
         }
         TrustedAction::SettleFailure { evidence, .. } => bounded(&[evidence]),
+        TrustedAction::ReleaseWorktreeHold { evidence, .. } => bounded(&[evidence]),
         _ => Ok(()),
     }
 }
@@ -367,8 +374,24 @@ fn hard_capacity(checkpoint: &Checkpoint, run: &Run) -> Result<usize> {
             }
         }
         // Failure settlement remains possible even if completion evidence
-        // does not arrive or fails its checks.
-        debit(&mut remaining, base + JSON_FIELD_BYTES)?;
+        // does not arrive or fails its checks. A `Dirty` settlement carries a
+        // bounded path list whose worst-case encoded size is reserved here, so
+        // the settlement stays writable at the contractual minimum slack.
+        debit(
+            &mut remaining,
+            base + JSON_FIELD_BYTES + MAX_SETTLEMENT_PATH_LIST_BYTES,
+        )?;
+        // A `Dirty` settlement leaves a hold, and every hold must be releasable
+        // at any later time, including after capacity is filled. Reserve the
+        // bounded release payload for that possible hold alongside the
+        // settlement credit.
+        debit(
+            &mut remaining,
+            FIXED_BYTES
+                + json_size(attempt.reservation.attempt.task.as_str())?
+                + JSON_FIELD_BYTES
+                + MAX_RELEASE_PATH_LIST_BYTES,
+        )?;
         if !attempt.reported {
             debit(&mut remaining, worker_event + FIELD_BYTES * 2 + 2)?;
         }
@@ -387,6 +410,15 @@ fn hard_capacity(checkpoint: &Checkpoint, run: &Run) -> Result<usize> {
         for _ in 0..attempt.verifications_remaining {
             debit(&mut remaining, verification)?;
         }
+    }
+    // Every active hold can be released at any time, carrying the same bounded
+    // inspected path list as a settlement. Release is not a settlement credit,
+    // so it is reserved separately or a hold would be unclearable at the floor.
+    for task in run.held_tasks() {
+        debit(
+            &mut remaining,
+            FIXED_BYTES + json_size(task)? + JSON_FIELD_BYTES + MAX_RELEASE_PATH_LIST_BYTES,
+        )?;
     }
     if fence_needed {
         debit(&mut remaining, RECOVERY_BYTES)?;
@@ -427,8 +459,9 @@ mod tests {
     use super::*;
     use crate::{
         lifecycle::{
-            ArtifactFingerprint, CheckObservation, CheckOutcome, FailedWorktree, Integration,
-            ReviewObservation, ReviewOutcome, TaskState, Usage, WorkerExit,
+            ArtifactFingerprint, AttemptId, CheckObservation, CheckOutcome, FailedWorktree,
+            Integration, MAX_SETTLEMENT_PATHS, ObjectFormat, ReviewObservation, ReviewOutcome,
+            TaskState, Usage, WorkerExit,
         },
         plan::Role,
     };
@@ -459,7 +492,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let runtime = Runtime::create(store, plan, context).unwrap();
+        let runtime = Runtime::create(store, plan, context, ObjectFormat::Sha1).unwrap();
         (directory, runtime)
     }
 
@@ -467,6 +500,7 @@ mod tests {
         Runtime::open(
             CheckpointStore::new(directory.path()).unwrap(),
             runtime.context.clone(),
+            runtime.object_format,
         )
     }
 
@@ -490,6 +524,142 @@ mod tests {
         live.attest(revision, Attestation(approval("x".repeat(spare + 1))))
             .unwrap()
             .revision
+    }
+
+    /// A trusted control record may spend the control reserve. This consumes it
+    /// down to roughly 256 bytes, a state the runtime permits but does not
+    /// budget future non-control work for.
+    fn exhaust_control_reserve(live: &mut Runtime, revision: Revision) -> Revision {
+        let skip = |evidence| TrustedAction::Skip {
+            task: "b".into(),
+            evidence,
+        };
+        let mut trial = live.snapshot().unwrap().run;
+        trial.apply_trusted(skip("x".into())).unwrap();
+        let spare = hard_capacity(&trial.checkpoint(), &trial).unwrap();
+        live.attest(
+            revision,
+            Attestation(skip("x".repeat(spare.saturating_sub(256) + 1))),
+        )
+        .unwrap()
+        .revision
+    }
+
+    /// Drives the single `a` attempt through bind, terminal, report, integrate
+    /// and two negative verifications, so only its settlement credit remains.
+    fn spend_attempt_credits(live: &mut Runtime) -> (AttemptId, WorkerIdentity, Revision) {
+        let a = live.reserve(0, "a").unwrap();
+        let worker = worker('a');
+        let attempt = a.value.attempt.clone();
+        let bound = live
+            .attest(
+                a.revision,
+                Attestation(TrustedAction::Bind {
+                    attempt: attempt.clone(),
+                    worker: worker.clone(),
+                }),
+            )
+            .unwrap()
+            .revision;
+        let terminal = live
+            .attest(
+                bound,
+                Attestation(TrustedAction::Terminal {
+                    attempt: attempt.clone(),
+                    observation: TerminalObservation::Worker {
+                        worker: worker.clone(),
+                        outcome: WorkerExit::Completed,
+                    },
+                }),
+            )
+            .unwrap()
+            .revision;
+        let reported = live
+            .report(
+                terminal,
+                AuthenticatedReport {
+                    observed: worker.clone(),
+                    report: WorkerReport {
+                        attempt: attempt.clone(),
+                        worker: worker.clone(),
+                        artifact: "candidate".into(),
+                        usage: Usage::Unknown,
+                    },
+                },
+            )
+            .unwrap()
+            .revision;
+        let artifact = ArtifactFingerprint::parse(&"a".repeat(40)).unwrap();
+        let integrated = live
+            .attest(
+                reported,
+                Attestation(TrustedAction::Integrate(Integration {
+                    attempt: attempt.clone(),
+                    candidate: "candidate".into(),
+                    artifact: artifact.clone(),
+                    integrator: "integrator".into(),
+                    evidence: "scope-inspection".into(),
+                })),
+            )
+            .unwrap()
+            .revision;
+        let observation = |evidence: &str| Verification {
+            attempt: attempt.clone(),
+            checks: vec![CheckObservation {
+                attempt: attempt.clone(),
+                artifact: artifact.clone(),
+                name: "tests".into(),
+                runner: "check-runner".into(),
+                outcome: CheckOutcome::Failed,
+                evidence: evidence.into(),
+            }],
+            review: ReviewObservation {
+                attempt: attempt.clone(),
+                artifact: artifact.clone(),
+                reviewer: "reviewer".into(),
+                role: Role::Sentinel,
+                outcome: ReviewOutcome::Rejected,
+                evidence: evidence.into(),
+            },
+        };
+        let negative = live
+            .attest(
+                integrated,
+                Attestation(TrustedAction::Verify(observation("first"))),
+            )
+            .unwrap()
+            .revision;
+        let exhausted_credits = live
+            .attest(
+                negative,
+                Attestation(TrustedAction::Recheck {
+                    supersedes: negative,
+                    reason: "second negative".into(),
+                    verification: observation("second"),
+                }),
+            )
+            .unwrap()
+            .revision;
+        (attempt, worker, exhausted_credits)
+    }
+
+    /// Thirty-two unique 64-byte paths made entirely of `"` and `\`: the
+    /// largest accepted list (both the 32-entry and 2048-byte bounds are
+    /// reached), with every byte doubling when JSON-escaped.
+    fn maximal_paths() -> Vec<String> {
+        let paths: Vec<String> = (0..MAX_SETTLEMENT_PATHS)
+            .map(|index| {
+                let mut path = format!("{index:02}");
+                let mut backslash = true;
+                while path.len() < 64 {
+                    path.push(if backslash { '\\' } else { '"' });
+                    backslash = !backslash;
+                }
+                path
+            })
+            .collect();
+        assert_eq!(paths.iter().map(String::len).sum::<usize>(), 2048);
+        paths
     }
 
     #[test]
@@ -599,6 +769,116 @@ mod tests {
     }
 
     #[test]
+    fn a_full_orchestra_batch_still_reserves_within_the_checkpoint_budget() {
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+            builder.permissions(Permissions::from_mode(0o700));
+        }
+        let directory = builder.tempdir().unwrap();
+        let store = CheckpointStore::new(directory.path()).unwrap();
+        let tasks: Vec<String> = (0..10)
+            .map(|index| {
+                format!(
+                    r#"{{"id":"t{index}","role":"FORGE","archangel":"MICHAEL","goal":"g","depends_on":[],"reads":[],"writes":["w{index}"],"checks":["c"],"skills":[]}}"#
+                )
+            })
+            .collect();
+        let plan = ValidatedPlan::parse(&format!(
+            r#"{{"mode":"Orchestra","max_parallel":10,"max_dispatches":10,"tasks":[{}]}}"#,
+            tasks.join(",")
+        ))
+        .unwrap();
+        let context = RunContext {
+            run_id: "run".into(),
+            backend: "backend".into(),
+            worktree: "worktree".into(),
+        };
+        let mut live = Runtime::create(store, plan, context, ObjectFormat::Sha1).unwrap();
+        let mut revision = 0;
+        for index in 0..10 {
+            revision = live
+                .reserve(revision, &format!("t{index}"))
+                .unwrap()
+                .revision;
+        }
+        assert_eq!(live.snapshot().unwrap().run().occupied_slots(), 10);
+    }
+
+    #[test]
+    fn maximal_dirty_settlement_stays_writable_after_the_control_reserve_is_spent() {
+        let (_directory, mut live) = fixture();
+        let (attempt, _worker, credits) = spend_attempt_credits(&mut live);
+        // The attempt is terminal, reported, integrated and out of verification
+        // attempts, so only the settlement credit is left to absorb the payload.
+        let filled = fill_available_capacity(&mut live, credits);
+        let exhausted = exhaust_control_reserve(&mut live, filled);
+
+        let settled = live
+            .attest(
+                exhausted,
+                Attestation(TrustedAction::SettleFailure {
+                    attempt,
+                    worktree: FailedWorktree::Dirty {
+                        paths: maximal_paths(),
+                    },
+                    evidence: "\u{1}".repeat(FIELD_BYTES),
+                }),
+            )
+            .unwrap();
+        let snapshot = live.snapshot().unwrap();
+        assert_eq!(snapshot.revision(), settled.revision);
+        assert_eq!(snapshot.run().state("a").unwrap(), TaskState::Failed);
+        assert!(matches!(
+            snapshot.run().worktree_hold("a"),
+            Some(FailedWorktree::Dirty { .. })
+        ));
+        assert_eq!(snapshot.run().occupied_slots(), 0);
+    }
+
+    #[test]
+    fn maximal_release_fits_after_a_settlement_at_the_floor() {
+        let (_directory, mut live) = fixture();
+        let (attempt, _worker, credits) = spend_attempt_credits(&mut live);
+        let filled = fill_available_capacity(&mut live, credits);
+        let exhausted = exhaust_control_reserve(&mut live, filled);
+        let settled = live
+            .attest(
+                exhausted,
+                Attestation(TrustedAction::SettleFailure {
+                    attempt,
+                    worktree: FailedWorktree::Dirty {
+                        paths: maximal_paths(),
+                    },
+                    evidence: "\u{1}".repeat(FIELD_BYTES),
+                }),
+            )
+            .unwrap();
+        assert!(
+            live.snapshot().unwrap().run().worktree_hold("a").is_some(),
+            "settlement must leave a hold to release"
+        );
+
+        // The release carries the largest inspected list the ledger accepts,
+        // made entirely of `"` and `\`, so every list byte doubles when JSON
+        // escaped, plus a control-heavy evidence field.
+        let released = live
+            .attest(
+                settled.revision,
+                Attestation(TrustedAction::ReleaseWorktreeHold {
+                    task: "a".into(),
+                    inspected: maximal_paths(),
+                    evidence: "\u{1}".repeat(FIELD_BYTES),
+                }),
+            )
+            .unwrap();
+        let snapshot = live.snapshot().unwrap();
+        assert_eq!(snapshot.revision(), released.revision);
+        assert_eq!(snapshot.run().worktree_hold("a"), None);
+    }
+
+    #[test]
     fn recovery_reconciliation_and_control_events_fit_at_full_capacity() {
         let (dir, mut live) = fixture();
         let reserved = live.reserve(0, "a").unwrap();
@@ -704,7 +984,9 @@ mod tests {
                 },
             },
         );
-        let artifact = ArtifactFingerprint::parse(&"a".repeat(64)).unwrap();
+        // The fixture binds SHA-1; the capacity model sizes the larger 64-char
+        // form, so a 40-char digest stays within the credit.
+        let artifact = ArtifactFingerprint::parse(&"a".repeat(40)).unwrap();
         let blob = "\u{1}".repeat(FIELD_BYTES);
         let integrated = apply(
             &mut live,

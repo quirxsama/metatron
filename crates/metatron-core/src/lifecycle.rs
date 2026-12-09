@@ -7,12 +7,42 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::plan::{Mode, Plan, Role, Task, ValidatedPlan};
+use crate::plan::{Mode, Plan, Role, Task, ValidatedPlan, scopes_overlap};
+use crate::worktree::evidence_path;
 
 const CHECKPOINT_VERSION: u32 = 1;
 const MAX_ATTEMPTS: u8 = 3;
 const MAX_VERIFICATIONS_PER_ATTEMPT: u8 = 2;
 const MAX_VERIFICATION_FIELD_BYTES: usize = 512;
+pub(crate) const MAX_SETTLEMENT_PATHS: usize = 32;
+pub(crate) const MAX_SETTLEMENT_PATH_BYTES: usize = 256;
+pub(crate) const MAX_SETTLEMENT_PATH_BYTES_TOTAL: usize = 2048;
+const MAX_RELEASE_EVIDENCE_BYTES: usize = 512;
+/// Worst-case encoded size of a settlement path list, reserved for every open
+/// attempt so a maximal `Dirty` settlement stays writable at the contractual
+/// minimum slack.
+///
+/// The payload is bounded by the raw-byte total, not by the per-path maximum:
+/// 32 paths of 256 bytes (8192 raw) would already exceed
+/// [`MAX_SETTLEMENT_PATH_BYTES_TOTAL`] and is refused before it can be
+/// recorded. Accepted paths pass the evidence grammar
+/// ([`crate::worktree::evidence_path`]), so they may contain non-ASCII text,
+/// which JSON emits raw, and `"` or `\`, which escape to two bytes each. The
+/// list therefore encodes to at most twice its raw bytes plus a small
+/// per-path envelope, and the constant leaves headroom. Reserving the
+/// per-path maximum instead (49 KiB per open attempt) would fit only eight of
+/// the ten attempts an Orchestra run must be able to reserve.
+pub(crate) const MAX_SETTLEMENT_PATH_LIST_BYTES: usize =
+    MAX_SETTLEMENT_PATH_BYTES_TOTAL * 2 + MAX_SETTLEMENT_PATHS * 4 + 256;
+
+/// Worst-case encoded size of a release's inspected path list.
+///
+/// A release is not a settlement credit: it can be requested at any time while
+/// a hold exists, including after capacity is filled. The inspected list has
+/// the same bounded shape as a settlement list, so the runtime reserves this
+/// much for every active hold, and alongside the settlement credit for every
+/// open attempt that could leave one.
+pub(crate) const MAX_RELEASE_PATH_LIST_BYTES: usize = MAX_SETTLEMENT_PATH_LIST_BYTES;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -103,27 +133,104 @@ pub enum TerminalObservation {
     },
 }
 
+/// The worktree state observed after a failed attempt.
+///
+/// A settlement that is not known baseline-clean retains the task's declared
+/// write scopes; only [`Self::BaselineRestored`] and [`Self::Unchanged`] release
+/// them. Unknown and dirty outcomes are reported, never repaired here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum FailedWorktree {
+    /// The assigned checkout was confirmed reverted to its baseline.
+    BaselineRestored,
+    /// The assigned checkout was inspected and holds no changes.
+    Unchanged,
+    /// The inspection found changes. Paths are bounded evidence; they are not
+    /// a complete diff and are never applied anywhere.
+    Dirty { paths: Vec<String> },
+    /// The checkout could not be inspected. The state is unknown, not clean.
+    Unknown,
+}
+
+impl FailedWorktree {
+    /// Whether this observation permits releasing the task's write scopes.
+    pub fn releases_scopes(&self) -> bool {
+        matches!(self, Self::BaselineRestored | Self::Unchanged)
+    }
+}
+
+/// The selected checkout's Git object format, attested by the runtime.
+///
+/// It is mandatory at run creation and belongs to the bound checkout, not to
+/// the journal. Every artifact fingerprint is checked against it when an
+/// integration or verification is recorded and when a checkpoint is restored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum FailedWorktree {
-    BaselineRestored,
-    Unchanged,
+pub enum ObjectFormat {
+    Sha1,
+    Sha256,
+}
+
+impl ObjectFormat {
+    /// Digest length in lowercase hexadecimal characters.
+    pub const fn hex_len(self) -> usize {
+        match self {
+            Self::Sha1 => 40,
+            Self::Sha256 => 64,
+        }
+    }
 }
 
 /// A full immutable SHA-1 or SHA-256 digest in lowercase hexadecimal.
 /// The runtime must resolve and attest the digest; parsing only validates syntax.
+///
+/// Deserialization and [`Self::parse`] are the legacy checkpoint-v1
+/// compatibility path: v1 checkpoints do not store the checkout's object
+/// format, so they accept either length. The restored run re-checks every
+/// fingerprint against the [`ObjectFormat`] supplied at creation and refuses a
+/// mismatch during replay. Call [`Self::parse_bound`] when constructing a new
+/// digest and the format is known.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct ArtifactFingerprint(String);
 
 impl ArtifactFingerprint {
+    /// Parses a digest without an object-format expectation.
+    ///
+    /// This is the compatibility path for legacy checkpoint-v1 artifacts; it
+    /// accepts either a 40- or 64-character digest. A run is never created
+    /// without an [`ObjectFormat`], and every observation is re-checked against
+    /// it, so this leniency cannot admit a mismatch into a live run. Prefer
+    /// [`Self::parse_bound`] wherever the format is known.
     pub fn parse(value: &str) -> std::result::Result<Self, LifecycleError> {
-        validate_fingerprint(value)?;
+        validate_fingerprint(value, None)?;
+        Ok(Self(value.into()))
+    }
+
+    /// Parses a digest that must match a known Git object format.
+    pub fn parse_bound(
+        value: &str,
+        format: ObjectFormat,
+    ) -> std::result::Result<Self, LifecycleError> {
+        validate_fingerprint(value, Some(format))?;
         Ok(Self(value.into()))
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// The object format implied by the digest length.
+    pub fn format(&self) -> ObjectFormat {
+        if self.0.len() == ObjectFormat::Sha1.hex_len() {
+            ObjectFormat::Sha1
+        } else {
+            ObjectFormat::Sha256
+        }
+    }
+
+    pub fn matches_format(&self, format: ObjectFormat) -> bool {
+        self.0.len() == format.hex_len()
     }
 }
 
@@ -131,19 +238,26 @@ impl TryFrom<String> for ArtifactFingerprint {
     type Error = LifecycleError;
 
     fn try_from(value: String) -> Result<Self> {
-        validate_fingerprint(&value)?;
+        validate_fingerprint(&value, None)?;
         Ok(Self(value))
     }
 }
 
-fn validate_fingerprint(value: &str) -> Result<()> {
+fn validate_fingerprint(value: &str, expected: Option<ObjectFormat>) -> Result<()> {
     require(
         matches!(value.len(), 40 | 64)
             && value
                 .bytes()
                 .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')),
         "expected a full lowercase SHA-1 or SHA-256 fingerprint",
-    )
+    )?;
+    if let Some(format) = expected {
+        require(
+            value.len() == format.hex_len(),
+            "fingerprint does not match the bound Git object format",
+        )?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,6 +363,16 @@ pub enum TrustedAction {
         worktree: FailedWorktree,
         evidence: String,
     },
+    /// Confirm that a held worktree and its scopes were inspected and may be
+    /// released. This records a decision; it does not clean or revert anything.
+    /// `inspected` asserts the roots that a clean post-settlement inspection
+    /// covered and must be a bounded, non-empty, unique list of
+    /// repository-relative evidence paths. Free text alone is refused.
+    ReleaseWorktreeHold {
+        task: String,
+        inspected: Vec<String>,
+        evidence: String,
+    },
     Retry(String),
     Skip {
         task: String,
@@ -331,6 +455,57 @@ pub(crate) struct OpenAttemptView<'a> {
     pub verifications_remaining: u8,
 }
 
+/// A failed attempt's frozen scope region.
+///
+/// It retains the task's declared writes, its declared reads and the observed
+/// dirty paths, because the failure means none of them can be treated as
+/// settled. `Unknown` has no observation to trust at all, so it freezes every
+/// write.
+#[derive(Debug)]
+struct WorktreeHold {
+    outcome: FailedWorktree,
+    writes: Vec<String>,
+    reads: Vec<String>,
+    dirty: Vec<String>,
+}
+
+impl WorktreeHold {
+    /// Paths this hold owns: declared writes plus observed dirty paths.
+    fn frozen(&self) -> impl Iterator<Item = &String> {
+        self.writes.iter().chain(&self.dirty)
+    }
+
+    /// Whether `task` may not be dispatched while this hold is in force.
+    ///
+    /// A candidate write or read conflicts with any frozen path
+    /// ([`Self::frozen`]: declared writes plus observed dirty paths), because
+    /// touching untrusted content there could capture or disturb it. A
+    /// candidate write also conflicts with any path the failed task only read.
+    /// Reads of a held read are admitted: the hold does not own that content.
+    /// The whole-root sentence applies unchanged through [`scopes_overlap`], so
+    /// a held read of `.` blocks every write.
+    fn blocks(&self, task: &Task) -> bool {
+        if matches!(self.outcome, FailedWorktree::Unknown) {
+            // With no trustworthy tree observation, no declared write can be
+            // proven safe. Read-only candidates stay admissible.
+            return !task.writes.is_empty();
+        }
+        let writes_over_frozen = task
+            .writes
+            .iter()
+            .any(|scope| self.frozen().any(|held| scopes_overlap(held, scope)));
+        let writes_over_reads = task
+            .writes
+            .iter()
+            .any(|scope| self.reads.iter().any(|held| scopes_overlap(held, scope)));
+        let reads_over_frozen = task
+            .reads
+            .iter()
+            .any(|scope| self.frozen().any(|held| scopes_overlap(held, scope)));
+        writes_over_frozen || writes_over_reads || reads_over_frozen
+    }
+}
+
 #[derive(Debug)]
 pub struct Run {
     plan: ValidatedPlan,
@@ -340,15 +515,23 @@ pub struct Run {
     tasks: BTreeMap<String, Progress>,
     approvals: BTreeSet<(Option<String>, String)>,
     open: BTreeMap<String, OpenAttempt>,
+    holds: BTreeMap<String, WorktreeHold>,
     handles: BTreeSet<String>,
     reconcile: BTreeSet<AttemptId>,
     last_negative: BTreeMap<(String, ArtifactFingerprint), u64>,
+    object_format: ObjectFormat,
     dispatches: usize,
     events: Vec<Event>,
 }
 
 impl Run {
-    pub fn new(plan: ValidatedPlan, context: RunContext) -> Result<Self> {
+    /// `object_format` is the selected checkout's Git object format. It is
+    /// mandatory: a run never silently accepts either digest length.
+    pub fn new(
+        plan: ValidatedPlan,
+        context: RunContext,
+        object_format: ObjectFormat,
+    ) -> Result<Self> {
         require(
             [&context.run_id, &context.backend, &context.worktree]
                 .into_iter()
@@ -382,9 +565,11 @@ impl Run {
             state: RunState::Running,
             approvals: BTreeSet::new(),
             open: BTreeMap::new(),
+            holds: BTreeMap::new(),
             handles: BTreeSet::new(),
             reconcile: BTreeSet::new(),
             last_negative: BTreeMap::new(),
+            object_format,
             dispatches: 0,
             events: Vec::new(),
         })
@@ -400,15 +585,25 @@ impl Run {
     }
 
     /// `observed` must come from the runtime after checking backend identity and
-    /// worktree state; do not copy it out of the checkpoint. The caller must
-    /// commit the recovery fence and reconciliation events before redispatch.
-    pub fn restore(checkpoint: Checkpoint, observed: RunContext) -> Result<Self> {
-        let mut run = Self::replay(checkpoint, observed)?;
+    /// worktree state; do not copy it out of the checkpoint. `object_format`
+    /// must be the format the runtime attests for the selected checkout; the
+    /// journal itself does not carry it. The caller must commit the recovery
+    /// fence and reconciliation events before redispatch.
+    pub fn restore(
+        checkpoint: Checkpoint,
+        observed: RunContext,
+        object_format: ObjectFormat,
+    ) -> Result<Self> {
+        let mut run = Self::replay(checkpoint, observed, object_format)?;
         run.start_recovery()?;
         Ok(run)
     }
 
-    pub(crate) fn replay(checkpoint: Checkpoint, observed: RunContext) -> Result<Self> {
+    pub(crate) fn replay(
+        checkpoint: Checkpoint,
+        observed: RunContext,
+        object_format: ObjectFormat,
+    ) -> Result<Self> {
         require(
             checkpoint.version == CHECKPOINT_VERSION,
             "unsupported lifecycle checkpoint version",
@@ -416,7 +611,7 @@ impl Run {
         require(checkpoint.context == observed, "recovery context mismatch")?;
         let plan = ValidatedPlan::new(checkpoint.plan)
             .map_err(|_| LifecycleError("invalid checkpoint plan"))?;
-        let mut run = Self::new(plan, observed)?;
+        let mut run = Self::new(plan, observed, object_format)?;
         for event in checkpoint.events {
             run.record(event)?;
         }
@@ -509,6 +704,27 @@ impl Run {
         &self.reconcile
     }
 
+    /// The failure settlement outcome that retains this task's frozen region.
+    /// While a hold exists the task cannot be retried and any candidate that
+    /// conflicts with the declared writes, declared reads or observed dirty
+    /// paths is excluded from the next ready batch until
+    /// [`TrustedAction::ReleaseWorktreeHold`] records a structured clean
+    /// inspection. An `Unknown` settlement blocks every candidate that declares
+    /// a write.
+    pub fn worktree_hold(&self, task: &str) -> Option<&FailedWorktree> {
+        self.holds.get(task).map(|hold| &hold.outcome)
+    }
+
+    /// Tasks whose scopes are still frozen by a worktree hold.
+    pub(crate) fn held_tasks(&self) -> impl Iterator<Item = &str> {
+        self.holds.keys().map(String::as_str)
+    }
+
+    /// The Git object format bound at creation.
+    pub fn object_format(&self) -> ObjectFormat {
+        self.object_format
+    }
+
     /// The next batch under the shared plan scheduler and current run policy.
     pub fn ready(&self) -> Vec<&str> {
         if self.can_dispatch().is_err() {
@@ -532,6 +748,7 @@ impl Run {
                 matches!(p.state, TaskState::Pending | TaskState::Retrying)
                     && p.attempts < MAX_ATTEMPTS
                     && self.approved(Some(&task.id), &task.approvals)
+                    && !self.held_scope_conflict(task)
             })
             .map(|t| t.id.as_str())
             .collect();
@@ -750,18 +967,63 @@ impl Run {
                 self.record_verification(verification, Some(*supersedes))
             }
             TrustedAction::SettleFailure {
-                attempt, evidence, ..
+                attempt,
+                worktree,
+                evidence,
             } => {
                 require(
                     self.attempt(attempt)?.terminal.is_some() && nonblank(evidence),
                     "terminal and worktree observations required",
+                )?;
+                require(
+                    match worktree {
+                        FailedWorktree::Dirty { paths } => bounded_paths(paths),
+                        FailedWorktree::BaselineRestored
+                        | FailedWorktree::Unchanged
+                        | FailedWorktree::Unknown => true,
+                    },
+                    "dirty worktree requires bounded unique relative paths",
                 )?;
                 let next = if self.state == RunState::Cancelled {
                     TaskState::Cancelled
                 } else {
                     TaskState::Failed
                 };
+                let task = attempt.task.clone();
+                let spec = self.spec(&task)?;
+                let writes = spec.writes.clone();
+                let reads = spec.reads.clone();
+                let dirty = match worktree {
+                    FailedWorktree::Dirty { paths } => paths.clone(),
+                    _ => Vec::new(),
+                };
                 self.finish(attempt, next);
+                if !worktree.releases_scopes() {
+                    self.holds.insert(
+                        task,
+                        WorktreeHold {
+                            outcome: worktree.clone(),
+                            writes,
+                            reads,
+                            dirty,
+                        },
+                    );
+                }
+                Ok(())
+            }
+            TrustedAction::ReleaseWorktreeHold {
+                task,
+                inspected,
+                evidence,
+            } => {
+                require(
+                    self.holds.contains_key(task)
+                        && bounded_paths(inspected)
+                        && nonblank(evidence)
+                        && evidence.len() <= MAX_RELEASE_EVIDENCE_BYTES,
+                    "invalid or absent worktree hold release",
+                )?;
+                self.holds.remove(task);
                 Ok(())
             }
             TrustedAction::Retry(task) => {
@@ -769,7 +1031,8 @@ impl Run {
                     self.state != RunState::Cancelled
                         && self.progress(task)?.state == TaskState::Failed
                         && self.progress(task)?.attempts < MAX_ATTEMPTS
-                        && self.dispatches < self.limits(self.mode).1,
+                        && self.dispatches < self.limits(self.mode).1
+                        && !self.holds.contains_key(task),
                     "task cannot retry",
                 )?;
                 self.progress_mut(task).state = TaskState::Retrying;
@@ -851,6 +1114,20 @@ impl Run {
             .all(|name| self.approvals.contains(&(task.cloned(), name.clone())))
     }
 
+    /// A retained failure region blocks any candidate that would write into it,
+    /// write over a path the failed task only read, or read a path in the frozen
+    /// set. See [`WorktreeHold::blocks`].
+    fn held_scope_conflict(&self, task: &Task) -> bool {
+        self.holds.values().any(|hold| hold.blocks(task))
+    }
+
+    fn require_object_format(&self, fingerprint: &ArtifactFingerprint) -> Result<()> {
+        require(
+            fingerprint.matches_format(self.object_format),
+            "fingerprint does not match the run's Git object format",
+        )
+    }
+
     fn bind(&mut self, id: &AttemptId, worker: &WorkerIdentity) -> Result<()> {
         let attempt = self.attempt(id)?;
         require(
@@ -902,6 +1179,7 @@ impl Run {
 
     fn record_integration(&mut self, integration: &Integration) -> Result<()> {
         let id = &integration.attempt;
+        self.require_object_format(&integration.artifact)?;
         let attempt = self.attempt(id)?;
         require(
             self.state != RunState::Cancelled
@@ -928,6 +1206,10 @@ impl Run {
         supersedes: Option<u64>,
     ) -> Result<()> {
         let id = &verification.attempt;
+        self.require_object_format(&verification.review.artifact)?;
+        for check in &verification.checks {
+            self.require_object_format(&check.artifact)?;
+        }
         let spec = self.spec(&id.task)?;
         let attempt = self.attempt(id)?;
         require(
@@ -1070,6 +1352,20 @@ fn nonblank(text: &str) -> bool {
 
 fn verification_field(value: &str) -> bool {
     value.len() <= MAX_VERIFICATION_FIELD_BYTES && nonblank(value)
+}
+
+/// Settlement and release evidence paths are bounded because they are recorded
+/// in the checkpoint and are only a sample of an inspection result, never a
+/// complete diff. `evidence_path` applies the evidence grammar, not the
+/// declared-plan grammar, so a legal on-disk name is never refused.
+fn bounded_paths(paths: &[String]) -> bool {
+    !paths.is_empty()
+        && paths.len() <= MAX_SETTLEMENT_PATHS
+        && paths
+            .iter()
+            .all(|path| path.len() <= MAX_SETTLEMENT_PATH_BYTES && evidence_path(path))
+        && paths.iter().map(String::len).sum::<usize>() <= MAX_SETTLEMENT_PATH_BYTES_TOTAL
+        && paths.iter().collect::<BTreeSet<_>>().len() == paths.len()
 }
 
 fn fresh_evidence(previous: &Verification, current: &Verification) -> bool {

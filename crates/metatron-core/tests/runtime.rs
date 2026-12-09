@@ -1,7 +1,7 @@
 use std::{fs, sync::Barrier, thread};
 
 use metatron_core::{
-    lifecycle::{EventKind, RunContext, TrustedAction},
+    lifecycle::{EventKind, ObjectFormat, RunContext, TrustedAction},
     plan::ValidatedPlan,
     runtime::{Runtime, RuntimeError},
     store::{CheckpointStore, StoreError},
@@ -44,13 +44,23 @@ fn private_dir() -> tempfile::TempDir {
 fn only_one_competing_reservation_can_commit_at_the_same_revision() {
     let dir = private_dir();
     let path = dir.path();
-    Runtime::create(CheckpointStore::new(path).unwrap(), plan(), context()).unwrap();
+    Runtime::create(
+        CheckpointStore::new(path).unwrap(),
+        plan(),
+        context(),
+        ObjectFormat::Sha1,
+    )
+    .unwrap();
     let start = Barrier::new(2);
     let results = thread::scope(|scope| {
         let writers = ["a", "b"].map(|task| {
             let start = &start;
             scope.spawn(move || {
-                let mut runtime = Runtime::open(CheckpointStore::new(path).unwrap(), context());
+                let mut runtime = Runtime::open(
+                    CheckpointStore::new(path).unwrap(),
+                    context(),
+                    ObjectFormat::Sha1,
+                );
                 start.wait();
                 runtime.reserve(0, task)
             })
@@ -65,7 +75,11 @@ fn only_one_competing_reservation_can_commit_at_the_same_revision() {
             .count(),
         1
     );
-    let fresh = Runtime::open(CheckpointStore::new(path).unwrap(), context());
+    let fresh = Runtime::open(
+        CheckpointStore::new(path).unwrap(),
+        context(),
+        ObjectFormat::Sha1,
+    );
     let snapshot = fresh.snapshot().unwrap();
     assert_eq!(snapshot.revision(), 2);
     assert_eq!(snapshot.run().dispatches(), 1);
@@ -89,11 +103,21 @@ fn only_one_competing_reservation_can_commit_at_the_same_revision() {
 fn live_owner_can_reserve_again_but_fresh_runtime_must_reconcile() {
     let dir = private_dir();
     let path = dir.path();
-    let mut live = Runtime::create(CheckpointStore::new(path).unwrap(), plan(), context()).unwrap();
+    let mut live = Runtime::create(
+        CheckpointStore::new(path).unwrap(),
+        plan(),
+        context(),
+        ObjectFormat::Sha1,
+    )
+    .unwrap();
     let a = live.reserve(0, "a").unwrap();
     assert_eq!(a.revision, 2);
     assert!(live.snapshot().unwrap().run().unreconciled().is_empty());
-    let mut fresh = Runtime::open(CheckpointStore::new(path).unwrap(), context());
+    let mut fresh = Runtime::open(
+        CheckpointStore::new(path).unwrap(),
+        context(),
+        ObjectFormat::Sha1,
+    );
     let snapshot = fresh.snapshot().unwrap();
     assert_eq!(snapshot.revision(), 2);
     assert_eq!(snapshot.run().unreconciled(), &([a.value.attempt].into()));
@@ -109,12 +133,23 @@ fn live_owner_can_reserve_again_but_fresh_runtime_must_reconcile() {
 fn rejects_corrupt_event_sequence_and_wrong_observed_context() {
     let dir = private_dir();
     let path = dir.path();
-    let mut live = Runtime::create(CheckpointStore::new(path).unwrap(), plan(), context()).unwrap();
+    let mut live = Runtime::create(
+        CheckpointStore::new(path).unwrap(),
+        plan(),
+        context(),
+        ObjectFormat::Sha1,
+    )
+    .unwrap();
     live.reserve(0, "a").unwrap();
     let mut other = context();
     other.backend = "not-the-backend".into();
     assert!(matches!(
-        Runtime::open(CheckpointStore::new(path).unwrap(), other).snapshot(),
+        Runtime::open(
+            CheckpointStore::new(path).unwrap(),
+            other,
+            ObjectFormat::Sha1,
+        )
+        .snapshot(),
         Err(RuntimeError::Lifecycle(_))
     ));
 
@@ -122,7 +157,11 @@ fn rejects_corrupt_event_sequence_and_wrong_observed_context() {
     let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     json["events"][0]["sequence"] = 9.into();
     fs::write(&file, serde_json::to_vec(&json).unwrap()).unwrap();
-    let fresh = Runtime::open(CheckpointStore::new(path).unwrap(), context());
+    let fresh = Runtime::open(
+        CheckpointStore::new(path).unwrap(),
+        context(),
+        ObjectFormat::Sha1,
+    );
     assert!(matches!(fresh.snapshot(), Err(RuntimeError::Lifecycle(_))));
     assert!(matches!(
         live.reserve(2, "b"),
@@ -134,7 +173,13 @@ fn rejects_corrupt_event_sequence_and_wrong_observed_context() {
 fn matching_revision_does_not_restore_live_trust_for_a_different_checkpoint() {
     let dir = private_dir();
     let path = dir.path();
-    let mut live = Runtime::create(CheckpointStore::new(path).unwrap(), plan(), context()).unwrap();
+    let mut live = Runtime::create(
+        CheckpointStore::new(path).unwrap(),
+        plan(),
+        context(),
+        ObjectFormat::Sha1,
+    )
+    .unwrap();
     let reservation = live.reserve(0, "a").unwrap();
     let file = path.join("checkpoint.json");
     let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
@@ -161,6 +206,7 @@ fn refuses_to_reserve_when_the_required_verification_would_not_fit() {
         CheckpointStore::new(dir.path()).unwrap(),
         ValidatedPlan::new(plan).unwrap(),
         context(),
+        ObjectFormat::Sha1,
     )
     .unwrap();
     assert!(matches!(
