@@ -1,0 +1,17 @@
+# Threat model
+
+Protect project source/state, credentials, approved spend, edition isolation, evidence integrity and worker identity. A repository, third-party skill, worker report, dashboard request and MCP request remain untrusted until validated. A local process with access to the same account can tamper with user-owned files; storage locking is cooperative and not a sandbox.
+
+| Risk | Required controls and release evidence |
+|---|---|
+| Traversal, case/Unicode aliases, symlink swaps, rename/delete and Git metadata | Recheck filesystem scopes and structural diffs against the run root; reject ambiguous paths. Planning-role writes must target exact Markdown files, including nonexistent paths, never directories or symlinks. Use permissions or an OS sandbox for enforcement, report inspection-only coverage otherwise. Test read/write, write/write, rename/symlink and repo escape cases. |
+| Duplicate workers, racing checkpoint writers, crash after spawn | Persist an attempt before dispatch; use per-store locks and atomic transactions, require reconciliation of ambiguous spawn and active handles; exercise multiple processes, interrupted publication and post-publication sync failure. Provision the run directory durably in its parent before allowing dispatch. |
+| Self approval, fabricated evidence, stale artifact revision | Separate worker/report/integration/verification identities and evidence classes; bind checks to immutable artifact identity; reject forged or replayed observations through public transports. |
+| Prompt injection and unsafe extension/skill behavior | Parse static metadata as data; report suspicious findings without declaring safety; run with least privileges and separate explicit approval for external side effects. Never expose arbitrary command execution through MCP. |
+| Secret leaks across events, process environments, host calls or memory | Restrict inherited environment and persisted schemas; no raw transcript by default; redact potentially sensitive output and avoid credential-shaped data in checkpoints, logs and project memory. Test failure and debug paths. |
+| Model spending and risk escalation bypass | Freeze approved ceilings; distinguish actual, estimated and unknown usage; require independent checks for high-impact changes in every edition/mode; test budget exhaustion and denied retries. |
+| Specialist-request amplification | Structured SRP only; bound open requests and dispatches, deduplicate by blocker, reject scope/permission/budget expansion, and record every decision durably. |
+| Routing misassignment or silent downgrade | Compile presets deterministically; mark capability provenance; require explicit approval for conductor-model changes; never relax verification or permissions; test unknown-model and exhausted-budget refusal. |
+| Local dashboard network/browser attacks | Loopback default, authentication, Host/Origin validation, CSRF, cookie and reconnect testing, safe output rendering and no fabricated capability indicators. |
+| Cross-project memory access | Trusted project identity, transactional per-project predicates, migration isolation and tested deletion/export; no external memory transfer by default. |
+| Installer/supply chain/private build leakage | Checksums and provenance, lockfile review, allowlisted archive manifests, backup/rollback and clean public builds. Require independent severity-ranked audit and resolve all critical/high release findings. |

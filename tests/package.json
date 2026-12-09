@@ -1,0 +1,8 @@
+{
+  "name": "metatron-schema-tests",
+  "private": true,
+  "description": "Pins the JSON Schema validator used by tests/test_plan_v2_schema.py.",
+  "dependencies": {
+    "ajv": "8.20.0"
+  }
+}

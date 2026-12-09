@@ -1,0 +1,8 @@
+# Migration plan
+
+1. Keep the published 3.0 skill directory and Python helper working while the Rust entry points mature. Validate the three retained examples both ways. Treat the strict published schema as the import contract; do not silently admit only-Python extensions.
+2. Import unversioned 3.0 plans as v1, then serialize explicitly versioned v2 plans using [`plan-v2.schema.json`](metatron/schemas/plan-v2.schema.json). Preserve role IDs, scope arrays, plan order, limits, goals, checks, approvals and optional task metadata; plan-declared approvals are requirements, never grants. Report unsupported fields and schema versions. Rust additionally checks graph and scheduling invariants.
+3. Keep v1 checkpoints read-only to the importer. Legacy handles and verification text are historical observations, not proof of worker termination or check execution. Do not auto-resume them; finish with 3.0 or create a new v2 run from the plan after reconciling legacy processes and worktrees. Retain the original file.
+4. Installer detects version and destination, dry-runs, backs up files before replacements, and can roll back only its own writes. Discover legacy Maestro only to offer opt-in backup; do not alter it or unrelated profiles. Never silently modify host config.
+5. Community→Pro uses the same compatible plan, config and checkpoint schemas. Pro→Community exports or preserves the project memory database only at the owner's direction; refuse active Pro-only config and unsettled Lightning runs, and require explicit conversion of configuration. Never delete memory automatically.
+6. Exercise fresh install, upgrade, rollback, Community→Pro and downgrade with preexisting unrelated files on Linux, Windows and macOS before classifying those paths supported.

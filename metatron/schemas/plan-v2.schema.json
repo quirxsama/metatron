@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:metatron:4.0.0:plan-v2.schema.json",
+  "title": "Metatron Run Plan v2",
+  "description": "Native plans explicitly declare plan_version 2. Rust also accepts unversioned 3.0 plans as legacy input and normalizes them to v2.",
+  "$comment": "Rust checks unique task IDs, dependency existence, self-dependencies and cycles. Runtime scheduling checks dependency verification, overlapping scopes, active reservations, approval eligibility, available slots and remaining dispatch budget. Project binding and canonical filesystem containment, including symlinks, require runtime checks; this schema checks only lexical paths. This schema caps reads and writes separately; Rust caps their combined count at 64 per task and 512 per plan. Rust limits both raw UTF-8 input (including whitespace) at parse time and normalized compact v2 JSON to 256 KiB each. Rust's JSON parser also rejects duplicate object keys and non-integer number tokens for integer fields; JSON Schema operates on parsed values.",
+  "type": "object",
+  "required": ["plan_version", "mode", "max_parallel", "max_dispatches", "tasks"],
+  "properties": {
+    "plan_version": {"type": "integer", "const": 2},
+    "run_id": {"type": "string", "minLength": 1},
+    "objective": {"type": "string", "minLength": 1},
+    "risk": {"enum": ["low", "medium", "high", "critical"]},
+    "approvals": {"$ref": "#/$defs/approvals"},
+    "notes": {"type": "array", "items": {"type": "string"}},
+    "mode": {"enum": ["Lite", "Standard", "Orchestra"]},
+    "max_parallel": {"type": "integer", "minimum": 1, "maximum": 10},
+    "max_dispatches": {"type": "integer", "minimum": 1, "maximum": 40},
+    "tasks": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 40,
+      "uniqueItems": true,
+      "contains": {"properties": {"depends_on": {"maxItems": 0}}, "required": ["depends_on"]},
+      "items": {
+        "type": "object",
+        "required": ["id", "role", "archangel", "goal", "depends_on", "reads", "writes", "checks", "skills"],
+        "properties": {
+          "id": {"$ref": "#/$defs/taskId"},
+          "role": {"enum": ["SCOUT", "VISIONARY", "ARCHITECT", "FORGE", "ORACLE", "SENTINEL"]},
+          "archangel": {"enum": ["URIEL", "JOPHIEL", "RAZIEL", "MICHAEL", "GABRIEL", "RAPHAEL"]},
+          "goal": {"$ref": "#/$defs/nonBlank"},
+          "non_goals": {"type": "array", "items": {"type": "string"}},
+          "depends_on": {"type": "array", "items": {"$ref": "#/$defs/taskId"}, "uniqueItems": true},
+          "reads": {"type": "array", "maxItems": 64, "items": {"anyOf": [{"const": "."}, {"$ref": "#/$defs/scope"}]}, "uniqueItems": true},
+          "writes": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/scope"}, "uniqueItems": true},
+          "checks": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/nonBlank"}, "uniqueItems": true},
+          "skills": {"type": "array", "items": {"$ref": "#/$defs/nonBlank"}, "uniqueItems": true},
+          "approvals": {"$ref": "#/$defs/approvals"},
+          "stop_conditions": {"type": "array", "items": {"type": "string"}}
+        },
+        "additionalProperties": false,
+        "allOf": [
+          {"if": {"properties": {"role": {"const": "SCOUT"}}, "required": ["role"]}, "then": {"properties": {"archangel": {"const": "URIEL"}, "writes": {"maxItems": 0}}}},
+          {"if": {"properties": {"role": {"const": "VISIONARY"}}, "required": ["role"]}, "then": {"properties": {"archangel": {"const": "JOPHIEL"}, "writes": {"items": {"pattern": "\\.md$"}}}}},
+          {"if": {"properties": {"role": {"const": "ARCHITECT"}}, "required": ["role"]}, "then": {"properties": {"archangel": {"const": "RAZIEL"}, "writes": {"items": {"pattern": "\\.md$"}}}}},
+          {"if": {"properties": {"role": {"const": "FORGE"}}, "required": ["role"]}, "then": {"properties": {"archangel": {"const": "MICHAEL"}}}},
+          {"if": {"properties": {"role": {"const": "ORACLE"}}, "required": ["role"]}, "then": {"properties": {"archangel": {"const": "GABRIEL"}, "writes": {"maxItems": 0}}}},
+          {"if": {"properties": {"role": {"const": "SENTINEL"}}, "required": ["role"]}, "then": {"properties": {"archangel": {"const": "RAPHAEL"}, "writes": {"maxItems": 0}}}}
+        ]
+      }
+    }
+  },
+  "allOf": [
+    {"if": {"properties": {"mode": {"const": "Lite"}}}, "then": {"properties": {"max_parallel": {"maximum": 1}, "max_dispatches": {"maximum": 1}}}},
+    {"if": {"properties": {"mode": {"const": "Standard"}}}, "then": {"properties": {"max_parallel": {"maximum": 4}, "max_dispatches": {"maximum": 12}}}},
+    {"$ref": "#/$defs/taskBudget"}
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "taskId": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}(?![\\s\\S])"},
+    "approvals": {"type": "array", "items": {"$ref": "#/$defs/nonBlank"}, "uniqueItems": true},
+    "nonBlank": {
+      "$comment": "Match at least one character outside the Unicode White_Space set used by Rust str::trim.",
+      "type": "string",
+      "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]"
+    },
+    "scope": {
+      "description": "Literal portable project-relative ASCII path, at most 1024 bytes. Only reads also allow the special value '.'.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "not": {
+        "anyOf": [
+          {"pattern": "[^ -~]|[\\\\*?\\[\\]:<>|\"~]"},
+          {"pattern": "^/|/$|//|(^|/) |[ .](/|$)"},
+          {"pattern": "(^|/)\\.[gG][iI][tT](/|$)"},
+          {"pattern": "(^|/)([cC][oO][nN]([iI][nN]\\$|[oO][uU][tT]\\$)?|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|([cC][oO][mM]|[lL][pP][tT])[0-9]) *(\\.|/|$)"}
+        ]
+      }
+    },
+    "taskBudget": {
+      "$comment": "Enforce tasks.length <= max_dispatches with standard JSON Schema keywords over the bounded dispatch range. The base maxItems covers a budget of 40.",
+      "allOf": [
+        {"if": {"properties": {"max_dispatches": {"const": 1}}}, "then": {"properties": {"tasks": {"maxItems": 1}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 2}}}, "then": {"properties": {"tasks": {"maxItems": 2}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 3}}}, "then": {"properties": {"tasks": {"maxItems": 3}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 4}}}, "then": {"properties": {"tasks": {"maxItems": 4}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 5}}}, "then": {"properties": {"tasks": {"maxItems": 5}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 6}}}, "then": {"properties": {"tasks": {"maxItems": 6}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 7}}}, "then": {"properties": {"tasks": {"maxItems": 7}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 8}}}, "then": {"properties": {"tasks": {"maxItems": 8}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 9}}}, "then": {"properties": {"tasks": {"maxItems": 9}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 10}}}, "then": {"properties": {"tasks": {"maxItems": 10}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 11}}}, "then": {"properties": {"tasks": {"maxItems": 11}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 12}}}, "then": {"properties": {"tasks": {"maxItems": 12}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 13}}}, "then": {"properties": {"tasks": {"maxItems": 13}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 14}}}, "then": {"properties": {"tasks": {"maxItems": 14}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 15}}}, "then": {"properties": {"tasks": {"maxItems": 15}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 16}}}, "then": {"properties": {"tasks": {"maxItems": 16}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 17}}}, "then": {"properties": {"tasks": {"maxItems": 17}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 18}}}, "then": {"properties": {"tasks": {"maxItems": 18}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 19}}}, "then": {"properties": {"tasks": {"maxItems": 19}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 20}}}, "then": {"properties": {"tasks": {"maxItems": 20}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 21}}}, "then": {"properties": {"tasks": {"maxItems": 21}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 22}}}, "then": {"properties": {"tasks": {"maxItems": 22}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 23}}}, "then": {"properties": {"tasks": {"maxItems": 23}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 24}}}, "then": {"properties": {"tasks": {"maxItems": 24}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 25}}}, "then": {"properties": {"tasks": {"maxItems": 25}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 26}}}, "then": {"properties": {"tasks": {"maxItems": 26}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 27}}}, "then": {"properties": {"tasks": {"maxItems": 27}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 28}}}, "then": {"properties": {"tasks": {"maxItems": 28}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 29}}}, "then": {"properties": {"tasks": {"maxItems": 29}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 30}}}, "then": {"properties": {"tasks": {"maxItems": 30}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 31}}}, "then": {"properties": {"tasks": {"maxItems": 31}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 32}}}, "then": {"properties": {"tasks": {"maxItems": 32}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 33}}}, "then": {"properties": {"tasks": {"maxItems": 33}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 34}}}, "then": {"properties": {"tasks": {"maxItems": 34}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 35}}}, "then": {"properties": {"tasks": {"maxItems": 35}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 36}}}, "then": {"properties": {"tasks": {"maxItems": 36}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 37}}}, "then": {"properties": {"tasks": {"maxItems": 37}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 38}}}, "then": {"properties": {"tasks": {"maxItems": 38}}}},
+        {"if": {"properties": {"max_dispatches": {"const": 39}}}, "then": {"properties": {"tasks": {"maxItems": 39}}}}
+      ]
+    }
+  }
+}
