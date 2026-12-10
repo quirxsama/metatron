@@ -251,7 +251,9 @@ Release and core-extension ledger for this run:
 | C-M1 | Conductor | Milestone | Local commit `10c430b` after the C-V1 pass; no push |
 | C-M2 | Conductor | Milestone | Local commit `f476275` for the reviewed budget journal; no push |
 | C3-R1 | MICHAEL `ses_da2fe3098ffeegvaLiCmzMKfoi` | Remediation | Settled-without-record attempts become unknowns instead of frozen estimates; doc truths; gate ordering; debited |
-| C3-V3 | RAPHAEL `ses_da2f9d190ffeGckfcSvTz2r4FX` | Independent verification (protected) | Running against `/tmp/opencode/metatron-c3r1.sha256` |
+| C3-V3 | RAPHAEL `ses_da2f9d190ffeGckfcSvTz2r4FX` | Independent verification (protected) | PASS on the R1 close-out: M1 deadlock gone, 44 probes, no bypass; one Medium version-marker note accepted; debited |
+| C3-DOC | Conductor | Documentation | Cap wording, SRP plan and `ARCHITECTURE` usage bullet aligned with the shipped version 3 fence; debited |
+| C3-V3b | RAPHAEL `ses_da2f29302ffeLZxcsBz09rUI0M` | Independent verification (protected delta) | PASS: nine doc lines only, M-1 accepted because version 2 is unreleased; debited |
 | C-L5 | RAZIEL `ses_da2f961e1ffercajyDDbbuL4H6` | Development | Decided per-open-attempt budget credit with 96-byte fields and 6 records; read-only; debited |
 | C3-R2 | MICHAEL `ses_da2efe213ffeOomMTjrrvpGsyr` | Development | Capacity credit, bound tightening and additive writer floor; debited |
 | C3-V4 | RAPHAEL `ses_da2f9d190ffeGckfcSvTz2r4FX` | Independent verification (protected) | BLOCK: unreadable v2 journals after tightening, `ReconcileActive` eating the budget reserve; debited |
@@ -280,6 +282,22 @@ record credits written, a second crash refuses a second `ReconcileActive` as `St
 `Terminal`, `SettleFailure` and `control(Cancel)` all commit and recorded figures survive. So the
 run cannot continue past that point yet never loses a legal exit; the close-only limitation is
 documented rather than solved by raising `CHECKPOINT_BYTES`/`MAX_BYTES` to 4 MiB.
+
+Community 4.0.0 shipped (2026-12-10). Local commit `e1243b2` (`release: 4.0.0 Community with
+the budget journal`) over the core milestone `edeccbd`, annotated tag `v4.0.0`, pushed to
+`https://github.com/quirxsama/metatron` together with `main`. The release delta was reviewed as a
+four-file candidate, then a five-file candidate after the checklist rewrite; the doc-only
+confirmation failed once on two residuals (README capacity causality, alpha test count) and passed
+after the fix on `/tmp/opencode/metatron-400c.sha256`. Artifacts were rebuilt from a clean clone of
+the tag: `metatron-4.0.0.tar.gz` (311 774 bytes, 129 entries, every file identical to
+`git ls-tree -r` on the tag) plus `SHA256SUMS`, verified member-by-member, and published at
+`https://github.com/quirxsama/metatron/releases/tag/v4.0.0`.
+
+Known environment limitation recorded with the release: this Git host stores the repository with
+SHA-256 object IDs, so a cargo `git` dependency cannot clone it (cargo initialises SHA-1
+repositories and libgit2 rejects the remote format). Pro's pre-release manifest therefore points at
+the reviewed Community checkout by path with the version requirement `4.0.0`, and the Pro packaging
+gate re-pins and verifies the public tag before any artifact is built.
 
 Remaining ceilings for this run are recorded against the grants above; the
 conductor debits a class only when a dispatch reaches a worker effect.
