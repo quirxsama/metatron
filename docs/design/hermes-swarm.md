@@ -204,9 +204,12 @@ and is measured separately, because it changes what the journal carries.
 
 1. **Pro origin.** `POLICY_ORIGIN` is a constant; Pro policies need a distinguishable origin
    before any Pro policy is activated.
-2. **Where profiles live.** Preset files compiled by the existing CLI, or typed constants in the
-   Pro crate. Presets keep one compiler; constants keep names stable. Recommend presets plus a
-   thin Pro wrapper that pins the preset digest per profile.
+2. **Where profiles live** — *decided (R5)*: the numbers are not in Community. `metatron-core`
+   keeps `ProfileSpec::new`, the fixed review gate, `resolve_spec` and the refusal codes; the
+   three bundles and their activation live in the private Pro crates
+   (`metatron-pro-hermes`). No cryptographic enforcement is claimed: the boundary is which code
+   and data are shipped, and a Community binary has neither the numbers nor a profile-aware CLI
+   surface.
 3. **Evidence reuse compatibility.** §6.2 adds `profile` and `reused_from` to `CheckObservation`
    inside the journal, which collides with the strict `CHECKPOINT_VERSION == 3` reader. Decide
    before implementing: a v4 journal for runs that reuse evidence, or gated fields.

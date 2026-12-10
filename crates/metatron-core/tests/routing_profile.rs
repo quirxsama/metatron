@@ -4,10 +4,10 @@
 
 use std::str::FromStr;
 
-use metatron_core::plan::{Archangel, Risk, Role, Task, ValidatedPlan};
+use metatron_core::plan::{Archangel, Mode, Risk, Role, Task, ValidatedPlan};
 use metatron_core::routing::TaskClass;
 use metatron_core::routing::preset::{IndependenceMode, Preset, SelectionMode};
-use metatron_core::routing::profile::{HermesProfile, ProfileSpec, resolve, resolve_spec};
+use metatron_core::routing::profile::{HermesProfile, ProfileSpec, resolve_spec};
 use serde_json::{Value, json};
 
 fn task(id: &str, role: &str, deps: &[&str], writes: &[&str], checks: &[&str]) -> Value {
@@ -94,8 +94,8 @@ fn preset(
 fn lightning_plan() -> ValidatedPlan {
     plan(
         "Standard",
-        2,
-        6,
+        3,
+        9,
         Some("low"),
         vec![
             task("t1", "FORGE", &[], &["src/a.rs"], &["cargo test"]),
@@ -147,6 +147,37 @@ fn bare_task(id: &str, role: Role, archangel: Archangel, checks: &[&str]) -> Tas
     }
 }
 
+/// A caller-supplied bundle, deliberately not the numbers any shipped preset
+/// uses: this file must not pin vendor data, only the rules that vet it.
+fn spec(profile: HermesProfile) -> ProfileSpec {
+    match profile {
+        HermesProfile::LightningFast => ProfileSpec::new(profile, Mode::Standard, 3, 9, 1, 1),
+        HermesProfile::Turbo => ProfileSpec::new(profile, Mode::Orchestra, 5, 20, 2, 1),
+        HermesProfile::Extreme => ProfileSpec::new(profile, Mode::Orchestra, 8, 32, 3, 1),
+    }
+}
+
+#[test]
+fn a_caller_supplied_spec_resolves_to_its_own_numbers() {
+    let resolved = resolve_spec(
+        &spec(HermesProfile::Turbo),
+        &turbo_plan(),
+        &preset("preferred", "distinct_model", 2, 1),
+    )
+    .expect("a legal spec resolves");
+
+    assert_eq!(resolved.profile(), HermesProfile::Turbo);
+    assert_eq!(resolved.target_parallel(), 5);
+    assert_eq!(resolved.dispatch_budget(), 20);
+    assert_eq!(resolved.max_fallbacks(), 2);
+    assert_eq!(resolved.max_escalations(), 1);
+    assert_eq!(resolved.selection_mode(), SelectionMode::Preferred);
+    assert_eq!(
+        resolved.required_independence(),
+        IndependenceMode::DistinctModel
+    );
+}
+
 #[test]
 fn profile_names_round_trip() {
     for (name, profile) in [
@@ -169,68 +200,6 @@ fn profile_names_round_trip() {
 }
 
 #[test]
-fn lightning_fast_resolves_to_the_design_numbers() {
-    let resolved = resolve(
-        HermesProfile::LightningFast,
-        &lightning_plan(),
-        &preset("preferred", "identity_only", 1, 1),
-    )
-    .expect("Lightning Fast resolves");
-
-    assert_eq!(resolved.profile(), HermesProfile::LightningFast);
-    assert_eq!(resolved.target_parallel(), 2);
-    assert_eq!(resolved.dispatch_budget(), 6);
-    assert_eq!(resolved.max_fallbacks(), 1);
-    assert_eq!(resolved.max_escalations(), 1);
-    assert_eq!(resolved.selection_mode(), SelectionMode::Preferred);
-    assert_eq!(
-        resolved.required_independence(),
-        IndependenceMode::IdentityOnly
-    );
-    assert_eq!(resolved.plan_risk(), Some(Risk::Low));
-}
-
-#[test]
-fn turbo_resolves_to_the_design_numbers() {
-    let resolved = resolve(
-        HermesProfile::Turbo,
-        &turbo_plan(),
-        &preset("preferred", "distinct_model", 2, 1),
-    )
-    .expect("Turbo resolves");
-
-    assert_eq!(resolved.profile(), HermesProfile::Turbo);
-    assert_eq!(resolved.target_parallel(), 6);
-    assert_eq!(resolved.dispatch_budget(), 24);
-    assert_eq!(resolved.max_fallbacks(), 2);
-    assert_eq!(resolved.max_escalations(), 1);
-    assert_eq!(
-        resolved.required_independence(),
-        IndependenceMode::DistinctModel
-    );
-}
-
-#[test]
-fn extreme_resolves_to_the_design_numbers() {
-    let resolved = resolve(
-        HermesProfile::Extreme,
-        &extreme_plan("medium"),
-        &preset("preferred", "distinct_model", 3, 1),
-    )
-    .expect("Extreme resolves");
-
-    assert_eq!(resolved.profile(), HermesProfile::Extreme);
-    assert_eq!(resolved.target_parallel(), 10);
-    assert_eq!(resolved.dispatch_budget(), 40);
-    assert_eq!(resolved.max_fallbacks(), 3);
-    assert_eq!(resolved.max_escalations(), 1);
-    assert_eq!(
-        resolved.required_independence(),
-        IndependenceMode::DistinctModel
-    );
-}
-
-#[test]
 fn refuses_a_parallel_target_above_the_mode_ceiling() {
     let plan = plan(
         "Lite",
@@ -239,8 +208,8 @@ fn refuses_a_parallel_target_above_the_mode_ceiling() {
         Some("low"),
         vec![task("t1", "FORGE", &[], &["src/a.rs"], &["cargo test"])],
     );
-    let error = resolve(
-        HermesProfile::LightningFast,
+    let error = resolve_spec(
+        &spec(HermesProfile::LightningFast),
         &plan,
         &preset("preferred", "identity_only", 1, 1),
     )
@@ -254,7 +223,7 @@ fn refuses_a_dispatch_budget_above_the_mode_ceiling() {
     // §3 fixes Turbo's budget at 24, which is inside Orchestra's 40, so the
     // ceiling refusal is reached with a custom spec (the §3 note calls the
     // numbers operator-tunable) rather than the shipped constant.
-    let spec = ProfileSpec::of(HermesProfile::Turbo).with_dispatch_budget(41);
+    let spec = spec(HermesProfile::Turbo).with_dispatch_budget(41);
     let error = resolve_spec(
         &spec,
         &extreme_plan("medium"),
@@ -274,8 +243,8 @@ fn refuses_a_dispatch_budget_above_the_plan() {
         Some("medium"),
         vec![task("t1", "FORGE", &[], &["src/a.rs"], &["cargo test"])],
     );
-    let error = resolve(
-        HermesProfile::Turbo,
+    let error = resolve_spec(
+        &spec(HermesProfile::Turbo),
         &plan,
         &preset("preferred", "distinct_model", 2, 1),
     )
@@ -286,8 +255,8 @@ fn refuses_a_dispatch_budget_above_the_plan() {
 
 #[test]
 fn refuses_a_fallback_cap_above_the_preset() {
-    let error = resolve(
-        HermesProfile::LightningFast,
+    let error = resolve_spec(
+        &spec(HermesProfile::LightningFast),
         &lightning_plan(),
         &preset("preferred", "identity_only", 0, 1),
     )
@@ -298,8 +267,8 @@ fn refuses_a_fallback_cap_above_the_preset() {
 
 #[test]
 fn refuses_an_escalation_cap_above_the_preset() {
-    let error = resolve(
-        HermesProfile::LightningFast,
+    let error = resolve_spec(
+        &spec(HermesProfile::LightningFast),
         &lightning_plan(),
         &preset("preferred", "identity_only", 1, 0),
     )
@@ -310,7 +279,7 @@ fn refuses_an_escalation_cap_above_the_preset() {
 
 #[test]
 fn lightning_fast_refuses_adaptive_selection() {
-    let fast = ProfileSpec::of(HermesProfile::LightningFast);
+    let fast = spec(HermesProfile::LightningFast);
     let error = fast
         .permits_selection(SelectionMode::Adaptive)
         .expect_err("Lightning Fast is preferred only");
@@ -319,12 +288,12 @@ fn lightning_fast_refuses_adaptive_selection() {
     assert!(fast.permits_selection(SelectionMode::Preferred).is_ok());
     assert!(fast.permits_selection(SelectionMode::Locked).is_ok());
     assert!(
-        ProfileSpec::of(HermesProfile::Turbo)
+        spec(HermesProfile::Turbo)
             .permits_selection(SelectionMode::Adaptive)
             .is_ok()
     );
     assert!(
-        ProfileSpec::of(HermesProfile::Extreme)
+        spec(HermesProfile::Extreme)
             .permits_selection(SelectionMode::Adaptive)
             .is_ok()
     );
@@ -335,13 +304,13 @@ fn lightning_fast_resolves_identity_only_at_low_risk() {
     for risk in [None, Some("low")] {
         let plan = plan(
             "Standard",
-            2,
-            6,
+            4,
+            12,
             risk,
             vec![task("t1", "FORGE", &[], &["src/a.rs"], &["cargo test"])],
         );
-        let resolved = resolve(
-            HermesProfile::LightningFast,
+        let resolved = resolve_spec(
+            &spec(HermesProfile::LightningFast),
             &plan,
             &preset("preferred", "identity_only", 1, 1),
         )
@@ -357,13 +326,13 @@ fn lightning_fast_resolves_identity_only_at_low_risk() {
 fn lightning_fast_refuses_identity_only_above_low_risk() {
     let plan = plan(
         "Standard",
-        2,
-        6,
+        4,
+        12,
         Some("high"),
         vec![task("t1", "FORGE", &[], &["src/a.rs"], &["cargo test"])],
     );
-    let error = resolve(
-        HermesProfile::LightningFast,
+    let error = resolve_spec(
+        &spec(HermesProfile::LightningFast),
         &plan,
         &preset("preferred", "identity_only", 1, 1),
     )
@@ -374,8 +343,8 @@ fn lightning_fast_refuses_identity_only_above_low_risk() {
 
 #[test]
 fn turbo_refuses_a_preset_that_declares_identity_only() {
-    let error = resolve(
-        HermesProfile::Turbo,
+    let error = resolve_spec(
+        &spec(HermesProfile::Turbo),
         &turbo_plan(),
         &preset("preferred", "identity_only", 2, 1),
     )
@@ -387,16 +356,16 @@ fn turbo_refuses_a_preset_that_declares_identity_only() {
 #[test]
 fn extreme_requires_distinct_family_at_critical_risk() {
     let plan = extreme_plan("critical");
-    let error = resolve(
-        HermesProfile::Extreme,
+    let error = resolve_spec(
+        &spec(HermesProfile::Extreme),
         &plan,
         &preset("preferred", "distinct_model", 3, 1),
     )
     .expect_err("Critical risk requires distinct_family (§3.3)");
     assert_eq!(error.code(), "routing.profile.independence_weaker");
 
-    let resolved = resolve(
-        HermesProfile::Extreme,
+    let resolved = resolve_spec(
+        &spec(HermesProfile::Extreme),
         &plan,
         &preset("preferred", "distinct_family", 3, 1),
     )
@@ -410,11 +379,11 @@ fn extreme_requires_distinct_family_at_critical_risk() {
 #[test]
 fn refuses_to_drop_a_mandatory_review_when_a_task_has_no_checks() {
     // `ValidatedPlan` requires at least one check per task, so this refusal can
-    // never be reached through `resolve`; the rule is public on the spec so it
+    // never be reached through `resolve_spec`; the rule is public on the spec so it
     // stays reachable and testable ("Fast is fewer round trips, never less
     // evidence", §2 invariant 2).
     let sentinel = bare_task("sentinel", Role::Sentinel, Archangel::Raphael, &[]);
-    let error = ProfileSpec::of(HermesProfile::LightningFast)
+    let error = spec(HermesProfile::LightningFast)
         .check_review_gate(&sentinel, Some(Risk::Low))
         .expect_err("a reviewed class may not declare zero checks");
     assert_eq!(error.code(), "routing.profile.review_gate");
@@ -422,7 +391,7 @@ fn refuses_to_drop_a_mandatory_review_when_a_task_has_no_checks() {
 
     let forge = bare_task("forge", Role::Forge, Archangel::Michael, &[]);
     assert!(
-        ProfileSpec::of(HermesProfile::LightningFast)
+        spec(HermesProfile::LightningFast)
             .check_review_gate(&forge, Some(Risk::Low))
             .is_ok()
     );
@@ -430,8 +399,8 @@ fn refuses_to_drop_a_mandatory_review_when_a_task_has_no_checks() {
 
 #[test]
 fn resolved_profile_reports_the_review_gate() {
-    let resolved = resolve(
-        HermesProfile::Turbo,
+    let resolved = resolve_spec(
+        &spec(HermesProfile::Turbo),
         &turbo_plan(),
         &preset("preferred", "distinct_model", 2, 1),
     )
@@ -453,7 +422,7 @@ fn resolve_never_mutates_the_plan_or_the_preset() {
     // fingerprint is the derived `Debug` rendering.
     let preset_before = format!("{preset:?}");
 
-    resolve(HermesProfile::Turbo, &plan, &preset).expect("Turbo resolves");
+    resolve_spec(&spec(HermesProfile::Turbo), &plan, &preset).expect("Turbo resolves");
 
     assert_eq!(
         serde_json::to_vec(plan.plan()).expect("plan serializes"),

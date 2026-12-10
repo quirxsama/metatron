@@ -20,7 +20,7 @@ use metatron_core::{
     lifecycle::{
         AttemptId, EventKind, ObjectFormat, Run, RunContext, TaskState, TrustedAction, WorkerExit,
     },
-    plan::ValidatedPlan,
+    plan::{Mode, ValidatedPlan},
     routing::{
         preset::Preset,
         profile::{HermesProfile, ProfileSpec, ResolvedProfile, resolve_spec},
@@ -174,10 +174,10 @@ fn preset() -> Preset {
 }
 
 fn profile(source: &str, target_parallel: Option<usize>) -> ResolvedProfile {
-    let spec = ProfileSpec::of(HermesProfile::LightningFast);
+    let spec = ProfileSpec::new(HermesProfile::LightningFast, Mode::Standard, 2, 6, 1, 1);
     let spec = match target_parallel {
         Some(target) => spec.with_target_parallel(target),
-        None => *spec,
+        None => spec,
     };
     resolve_spec(&spec, &parse_plan(source), &preset()).expect("profile resolves")
 }

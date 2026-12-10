@@ -8,12 +8,12 @@
 //! value above the ceiling is a compile refusal, not a clamp. §2 invariant 2:
 //! "Fast is fewer round trips, never less evidence".
 //!
-//! The table of §3 is compile-time data here. [`ProfileSpec::of`] returns the
-//! static spec; [`resolve`] validates it and returns the effective values a
-//! conductor and the swarm admission policy read. [`resolve_spec`] is the same
-//! resolution over a caller-supplied spec, because §3 calls the numbers
-//! operator-tunable and a refusal must stay reachable when a knob is pushed
-//! past a ceiling.
+//! The numbers of §3 are not in this module. §3 calls them operator-tunable and
+//! the shipped bundles are vendor data, owned by the Pro crates
+//! (`metatron-pro-hermes`). What stays here is the machinery that decides
+//! whether any bundle may be compiled for a plan: [`ProfileSpec::new`] fixes the
+//! review gate, and [`resolve_spec`] refuses a bundle that widens past a
+//! ceiling, drops a mandatory review or weakens independence.
 //!
 //! # What this slice decides and what it does not
 //!
@@ -180,11 +180,12 @@ impl ReviewPolicy {
 const REVIEW_CLASSES: &[TaskClass] = &[TaskClass::RenderedReview, TaskClass::TechnicalReview];
 const ALWAYS_REVIEWED: &[Risk] = &[Risk::High, Risk::Critical];
 
-/// One profile as compile-time data (§3).
+/// One profile's throughput knobs (§3) awaiting validation.
 ///
-/// Returned by [`ProfileSpec::of`] as a `'static` reference. The builder methods
-/// exist because §3 calls the numbers operator-tunable; resolution validates the
-/// result exactly as it validates the shipped table.
+/// Built with [`ProfileSpec::new`] from values a caller supplies — the shipped
+/// bundles live in the Pro crates. The builder methods exist because §3 calls the
+/// numbers operator-tunable; [`resolve_spec`] validates the result before a
+/// conductor or the swarm policy may read it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProfileSpec {
     profile: HermesProfile,
@@ -196,52 +197,36 @@ pub struct ProfileSpec {
     review: ReviewPolicy,
 }
 
-static LIGHTNING_FAST: ProfileSpec = ProfileSpec {
-    profile: HermesProfile::LightningFast,
-    mode: Mode::Standard,
-    target_parallel: 2,
-    dispatch_budget: 6,
-    max_fallbacks: 1,
-    max_escalations: 1,
-    review: ReviewPolicy {
-        classes: REVIEW_CLASSES,
-        always_at: ALWAYS_REVIEWED,
-    },
-};
-
-static TURBO: ProfileSpec = ProfileSpec {
-    profile: HermesProfile::Turbo,
-    mode: Mode::Orchestra,
-    target_parallel: 6,
-    dispatch_budget: 24,
-    max_fallbacks: 2,
-    max_escalations: 1,
-    review: ReviewPolicy {
-        classes: REVIEW_CLASSES,
-        always_at: ALWAYS_REVIEWED,
-    },
-};
-
-static EXTREME: ProfileSpec = ProfileSpec {
-    profile: HermesProfile::Extreme,
-    mode: Mode::Orchestra,
-    target_parallel: 10,
-    dispatch_budget: 40,
-    max_fallbacks: 3,
-    max_escalations: 1,
-    review: ReviewPolicy {
-        classes: REVIEW_CLASSES,
-        always_at: ALWAYS_REVIEWED,
-    },
-};
-
 impl ProfileSpec {
-    /// The compile-time spec for one profile (§3 table).
-    pub fn of(profile: HermesProfile) -> &'static ProfileSpec {
-        match profile {
-            HermesProfile::LightningFast => &LIGHTNING_FAST,
-            HermesProfile::Turbo => &TURBO,
-            HermesProfile::Extreme => &EXTREME,
+    /// Builds a spec for one profile from its throughput knobs.
+    ///
+    /// The review gate is deliberately not a parameter: [`ReviewPolicy`] is
+    /// fixed to the classes and risk tiers of §3.1–§3.3 here, so a caller that
+    /// supplies its own numbers still cannot drop a mandatory independent
+    /// review. §2 invariant 2 is structural rather than merely validated.
+    ///
+    /// The numbers themselves are vendor data. The three shipped bundles live in
+    /// the Pro crates (`metatron-pro-hermes`); this module owns the rules that
+    /// decide whether any bundle may be compiled.
+    pub const fn new(
+        profile: HermesProfile,
+        mode: Mode,
+        target_parallel: usize,
+        dispatch_budget: usize,
+        max_fallbacks: usize,
+        max_escalations: usize,
+    ) -> Self {
+        Self {
+            profile,
+            mode,
+            target_parallel,
+            dispatch_budget,
+            max_fallbacks,
+            max_escalations,
+            review: ReviewPolicy {
+                classes: REVIEW_CLASSES,
+                always_at: ALWAYS_REVIEWED,
+            },
         }
     }
 
@@ -472,14 +457,6 @@ impl std::error::Error for ProfileError {}
 /// parallel, mode dispatch, plan dispatch, fallback caps, selection mode,
 /// independence, review gate — so a bundle with several defects reports the
 /// most structural one first.
-pub fn resolve(
-    profile: HermesProfile,
-    plan: &ValidatedPlan,
-    preset: &Preset,
-) -> Result<ResolvedProfile, ProfileError> {
-    resolve_spec(ProfileSpec::of(profile), plan, preset)
-}
-
 /// Resolves a caller-supplied spec, the tunable-values entry point of §3.
 ///
 /// # Errors
