@@ -63,6 +63,24 @@ P1R closed Phase 1 with no Critical finding. Both High findings were fixed by th
 
 Deferred review findings, recorded rather than fixed: `SettleFailure.worktree` has no dirty/unknown variant and write scopes release unconditionally (P2B owns dirty-worktree policy); plan admission still accepts check-heavy tasks that the current scheduler cannot dispatch; trusted control strings rely on runtime length checks rather than plan-level bounds; fingerprints are not bound to the repository object format and `valid_scope` permits Git pathspec magic (P2B); `Snapshot::run` exposes the projected fence; replay is O(n²) in journal length; verification of real host effects remains unrun.
 
+## Prompt architecture enhancement
+
+This is an additive DAG branch. [Audit, design and acceptance plan](docs/design/prompt-architecture.md).
+`PROMPT-*` IDs are distinct from the original `P0`–`P8` milestones. MIR registry and activation
+continue on P4 independently. A live run that uses the new contract must pass its host
+preflight. The first ledger-bound live wave remains an approval-gated integration smoke,
+separate from the comparison below.
+
+| ID | Depends on | Owner | Deliverable and acceptance | Status |
+|---|---|---|---|---|
+| PROMPT-AUDIT | P2A | METATRON | Audit native/portable dispatch and pin an offline baseline; reproduce missing mandatory fields through the fake host | Delivered at baseline `ccdedb1`; no live turn |
+| PROMPT-0 | PROMPT-AUDIT | MICHAEL → RAPHAEL | Shared six-role and worker contract; truthful capabilities, permission preflight, deterministic mandatory-fit refusal before reserve; portable parity fixtures and native wire checks | Planned |
+| PROMPT-1 | PROMPT-0 | MICHAEL → RAPHAEL | Pure host-neutral prompt compiler with typed layering; native and portable adapters consume equivalent semantics; prove isolation from Routing, state and host effects | Planned |
+| PROMPT-2 | PROMPT-1, P1D | MICHAEL → RAPHAEL | Intent, complexity and repo maturity evaluated separately; advisory direct/reuse/delegate/block recommendations; preserve governor/SRP gates and deduplication | Planned |
+| PROMPT-3 | PROMPT-1 | MICHAEL → RAPHAEL | Evidence-backed role amendments; separate risk preflight from independent review; preserve design/render ownership | Planned |
+| PROMPT-4 | PROMPT-1 | MICHAEL → RAPHAEL | Optional evidence-gated model presentation; generic fallback; mandatory semantic parity; keep unproven variants out of defaults | Planned |
+| PROMPT-5 | PROMPT-2, PROMPT-3, PROMPT-4 | METATRON → RAPHAEL | Owner-approved paired evaluation; independent oracles, matched model/task/tools/state and explicit missing coverage | Planned; also gated on P1P's raw sidecar and the first ledger-bound integration smoke |
+
 ## Phase 2 run (separate orchestration budget)
 
 Phase 1 closed at local commit `0c41499`. Phase 2 starts a new dispatch ledger with a ceiling of 12 dispatches, independent of the Phase 1 ledger (24 used there). Phase 2 owns host integration only: P2A OpenCode adapter, P2B Git/worktree enforcement, P2C local MCP. Design documents from Phase 1 stay reference-only; they are not rewritten unless an implementation contradicts them.
