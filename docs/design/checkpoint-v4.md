@@ -112,9 +112,9 @@ dispatch_routed_wave(..., routes: &RouteTable, ...)
 ```
 
 `RouteTable` is a caller projection of the compiled artifact, keyed by task. It
-is not authority: `Run::reserve_routed` re-validates the binding against the
-active policy digest, so a stale or invented table is refused by core, not by
-the conductor. The routed wave checks the table for every admitted task after
+must be built from the verified artifact by the caller. `Run::reserve_routed`
+requires an active policy and validates binding shape; it does not verify that
+the artifact contains the supplied binding. The routed wave checks the table for every admitted task after
 admission and before its first write; a task without a route fails the wave with
 `DispatchError::Route` and commits nothing, instead of reserving part of it.
 

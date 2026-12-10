@@ -118,17 +118,11 @@
 //!    loop answers no prompt.
 //! 9. **Prompt.** Built from the task alone — id, role, goal, write scopes and
 //!    checks — so the same plan, profile and run state produce the same bytes.
-//!    It states the scope rule and the reporting duty *before* the lists, so a
-//!    truncated prompt still carries both obligations. Read scopes are not in the
-//!    prompt: they are not a permission, and a read outside them is not a
-//!    violation.
-//! 10. **Bound.** [`MAX_PROMPT_BYTES`] is 8 KiB of UTF-8. A prompt that would
-//!     exceed it is cut at a line boundary and ends with [`TRUNCATED_MARKER`],
-//!     which names the bound and says the list is incomplete; the conductor never
-//!     sends a prompt it silently shortened. Real plans stay far below the bound:
-//!     a task declares at most 64 scopes of at most 1 KiB, which only a
-//!     pathological plan reaches, and a truncated wave is still durable work the
-//!     caller can see and settle.
+//!    Read scopes are not in the prompt: they are not a permission, and a read
+//!    outside them is not a violation.
+//! 10. **Bound.** Every admitted prompt is prepared up front. If any exceeds
+//!     [`MAX_PROMPT_BYTES`] (8 KiB of UTF-8), the whole wave is refused before
+//!     its first reservation or host call.
 //! 11. **Reconciliation identity.** `WorkerIdentity::handle` is the session id the
 //!     host reports and `actor` is the run's backend, the same string this module
 //!     sends as the model provider. The pair is derived from the host's answer,
@@ -240,8 +234,10 @@ pub const CODE_SNAPSHOT: &str = "routing.dispatch.snapshot";
 pub const CODE_RECONCILE: &str = "routing.dispatch.reconcile";
 /// Stable wire code for a routed wave that names a task with no frozen route.
 pub const CODE_ROUTE: &str = "routing.dispatch.route";
+/// The admitted wave contains a required prompt that exceeds the transport cap.
+pub const CODE_PROMPT: &str = "prompt.dispatch.too_large";
 
-/// The largest prompt this module builds, in UTF-8 bytes.
+/// The largest prompt this module will submit, in UTF-8 bytes.
 pub const MAX_PROMPT_BYTES: usize = 8 * 1024;
 
 /// The model id sent at create time.
@@ -251,7 +247,7 @@ pub const MAX_PROMPT_BYTES: usize = 8 * 1024;
 /// slice that owns model routing replaces it.
 pub const DEFAULT_MODEL_ID: &str = "default";
 
-/// Ends a prompt that was cut at [`MAX_PROMPT_BYTES`].
+/// Marker used by older versions that truncated prompts.
 pub const TRUNCATED_MARKER: &str =
     "\n[prompt truncated at the 8 KiB bound: the declared lists above are incomplete]";
 
@@ -359,12 +355,9 @@ impl fmt::Display for RouteEvidence {
 
 /// The frozen route for each task a routed wave may admit.
 ///
-/// The table is the caller's projection of the compiled policy: it names, per
-/// task, exactly the `provider`/`model` the policy froze. It is not authority —
-/// [`Runtime::reserve_routed`] re-checks the binding against the journal's active
-/// policy and refuses what it does not freeze — so a table that disagrees with
-/// the journal cannot dispatch anything the policy did not choose; it only fails
-/// earlier.
+/// The caller must derive the bindings from the verified compiled artifact.
+/// [`Runtime::reserve_routed`] requires an active policy and validates the
+/// binding's shape, but does not verify its membership in the artifact.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RouteTable {
     bindings: BTreeMap<String, RouteBinding>,
@@ -624,6 +617,13 @@ pub enum DispatchError {
         /// The first admitted task without a frozen route, in wave order.
         task: String,
     },
+    /// A required prompt exceeds the byte cap. No task was reserved.
+    PromptTooLarge {
+        /// The first task whose prompt is oversized.
+        task: String,
+        /// Complete UTF-8 length, including framing.
+        bytes: usize,
+    },
 }
 
 impl DispatchError {
@@ -635,6 +635,7 @@ impl DispatchError {
             Self::Host { .. } => CODE_HOST,
             Self::Reconcile { .. } => CODE_RECONCILE,
             Self::Route { .. } => CODE_ROUTE,
+            Self::PromptTooLarge { .. } => CODE_PROMPT,
         }
     }
 
@@ -642,7 +643,10 @@ impl DispatchError {
     /// committing anything.
     pub fn reserved(&self) -> &[ReservedTask] {
         match self {
-            Self::Snapshot { .. } | Self::Reconcile { .. } | Self::Route { .. } => &[],
+            Self::Snapshot { .. }
+            | Self::Reconcile { .. }
+            | Self::Route { .. }
+            | Self::PromptTooLarge { .. } => &[],
             Self::Reserve { reserved, .. } | Self::Host { reserved, .. } => reserved,
         }
     }
@@ -651,9 +655,10 @@ impl DispatchError {
     pub fn task(&self) -> Option<&str> {
         match self {
             Self::Snapshot { .. } => None,
-            Self::Reserve { task, .. } | Self::Host { task, .. } | Self::Route { task } => {
-                Some(task)
-            }
+            Self::Reserve { task, .. }
+            | Self::Host { task, .. }
+            | Self::Route { task }
+            | Self::PromptTooLarge { task, .. } => Some(task),
             Self::Reconcile { attempt, .. } => Some(attempt.task.as_str()),
         }
     }
@@ -701,6 +706,10 @@ impl fmt::Display for DispatchError {
                 "{}: task {task:?} has no frozen route in the table; nothing was reserved",
                 CODE_ROUTE
             ),
+            Self::PromptTooLarge { task, bytes } => write!(
+                f,
+                "{CODE_PROMPT}: task {task:?} requires {bytes} UTF-8 bytes; limit is {MAX_PROMPT_BYTES}"
+            ),
         }
     }
 }
@@ -714,7 +723,7 @@ impl std::error::Error for DispatchError {
             // The ambiguity refusal, when there is one, is described by
             // `Display`; a single `source` cannot carry both.
             Self::Host { error, .. } => Some(error),
-            Self::Route { .. } => None,
+            Self::Route { .. } | Self::PromptTooLarge { .. } => None,
         }
     }
 }
@@ -902,6 +911,20 @@ fn dispatch_wave_inner(
             task: missing.clone(),
         });
     }
+    let prepared = wave
+        .admitted()
+        .iter()
+        .map(|task_id| {
+            // Admission only returns IDs found in the plan.
+            let task = plan
+                .plan()
+                .tasks
+                .iter()
+                .find(|task| task.id == *task_id)
+                .expect("admission only returns ids it found in the plan");
+            build_prompt(task).map(|text| (task_id, Prompt::text(text)))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let mut revision = revision;
     let mut reserved = Vec::with_capacity(wave.admitted().len());
     let mut telemetry = telemetry;
@@ -914,19 +937,7 @@ fn dispatch_wave_inner(
         },
     );
 
-    for task_id in wave.admitted() {
-        // `swarm::admit` walks the ready list it was given and ignores ids it
-        // cannot find in this plan, so an admitted id is always a plan task.
-        let task = plan
-            .plan()
-            .tasks
-            .iter()
-            .find(|task| task.id == *task_id)
-            .expect("admission only returns ids it found in the plan");
-        // Built before the write so a prompt can never be assembled from a
-        // half-committed wave, and so this step cannot fail after the journal
-        // moved.
-        let text = build_prompt(task);
+    for (task_id, prompt) in prepared {
         // The pre-check above proves every admitted task has a binding when the
         // wave is routed.
         let route = routes.map(|routes| {
@@ -1046,7 +1057,6 @@ fn dispatch_wave_inner(
             observed,
         );
 
-        let prompt = Prompt::text(text);
         emit_attempt(
             &mut telemetry,
             &attempt,
@@ -1471,84 +1481,40 @@ fn role_name(role: Role) -> &'static str {
 }
 
 /// The prompt for one task: bounded and derived from the task alone.
-fn build_prompt(task: &Task) -> String {
-    let mut prompt = BoundedPrompt::new();
-    prompt.line(&format!("task: {}", task.id));
-    prompt.line(&format!("role: {}", role_name(task.role)));
-    prompt.line(&format!("goal: {}", task.goal));
-    prompt.line("");
-    prompt
-        .line("Scope: write only inside the declared write scopes listed below. A write, rename,");
-    prompt
-        .line("delete or generated artifact outside them is a scope violation: stop and report it");
-    prompt.line("instead of making the change, and do not widen a scope yourself.");
-    prompt.line("");
-    prompt
-        .line("Report: when the turn ends, report every check you ran with its exact command and");
-    prompt.line("its outcome, and every path you changed. Run the checks declared below.");
-    prompt.line("Do not claim a check you did not run.");
-    prompt.line("");
+fn build_prompt(task: &Task) -> Result<String, DispatchError> {
+    let mut prompt = format!(
+        "task: {}\nrole: {}\ngoal: {}\n\n\
+         Scope: write only inside the declared write scopes listed below. A write, rename,\n\
+         delete or generated artifact outside them is a scope violation: stop and report it\n\
+         instead of making the change, and do not widen a scope yourself.\n\n\
+         Report: when the turn ends, report every check you ran with its exact command and\n\
+         its outcome, and every path you changed. Run the checks declared below.\n\
+         Do not claim a check you did not run.\n\n",
+        task.id,
+        role_name(task.role),
+        task.goal,
+    );
     if task.writes.is_empty() {
-        prompt.line("write scopes: none declared, so this task may not write anything.");
+        prompt.push_str("write scopes: none declared, so this task may not write anything.");
     } else {
-        prompt.line("write scopes:");
+        prompt.push_str("write scopes:");
         for write in &task.writes {
-            prompt.line(&format!("- {write}"));
+            prompt.push_str("\n- ");
+            prompt.push_str(write);
         }
     }
-    prompt.line("");
-    prompt.line("checks:");
+    prompt.push_str("\n\nchecks:");
     for check in &task.checks {
-        prompt.line(&format!("- {check}"));
+        prompt.push_str("\n- ");
+        prompt.push_str(check);
     }
-    prompt.finish()
-}
-
-/// A line builder that never exceeds [`MAX_PROMPT_BYTES`].
-///
-/// Room for [`TRUNCATED_MARKER`] is held back from the start, so a cut prompt
-/// still ends with the marker and the whole string is bounded by the cap. The
-/// cut is at a line boundary and depends only on the input text, so it is
-/// deterministic.
-struct BoundedPrompt {
-    text: String,
-    budget: usize,
-    full: bool,
-}
-
-impl BoundedPrompt {
-    fn new() -> Self {
-        Self {
-            text: String::new(),
-            budget: MAX_PROMPT_BYTES - TRUNCATED_MARKER.len(),
-            full: false,
-        }
+    if prompt.len() > MAX_PROMPT_BYTES {
+        return Err(DispatchError::PromptTooLarge {
+            task: task.id.clone(),
+            bytes: prompt.len(),
+        });
     }
-
-    fn line(&mut self, line: &str) {
-        if self.full {
-            return;
-        }
-        // A leading newline separates lines; the first line has no separator.
-        let separator = usize::from(!self.text.is_empty());
-        let need = separator + line.len();
-        if need <= self.budget {
-            if separator == 1 {
-                self.text.push('\n');
-            }
-            self.text.push_str(line);
-            self.budget -= need;
-        } else {
-            self.full = true;
-        }
-    }
-
-    fn finish(mut self) -> String {
-        if self.full {
-            self.text.push_str(TRUNCATED_MARKER);
-        }
-        self.text
-    }
+    Ok(prompt)
 }
 
 #[cfg(test)]
@@ -1574,7 +1540,7 @@ mod tests {
 
     #[test]
     fn a_prompt_names_the_task_its_scopes_and_its_checks() {
-        let text = build_prompt(&task("a", &["src/alpha.rs"], &["cargo test"]));
+        let text = build_prompt(&task("a", &["src/alpha.rs"], &["cargo test"])).unwrap();
         for expected in [
             "task: a",
             "role: FORGE",
@@ -1591,28 +1557,29 @@ mod tests {
 
     #[test]
     fn a_prompt_without_write_scopes_says_nothing_may_be_written() {
-        let text = build_prompt(&task("a", &[], &["cargo test"]));
+        let text = build_prompt(&task("a", &[], &["cargo test"])).unwrap();
         assert!(text.contains("none declared"), "{text}");
         assert!(!text.contains("write scopes:\n-"), "{text}");
     }
 
     #[test]
-    fn an_oversized_prompt_is_cut_and_marked() {
-        let wide = "w".repeat(metatron_core::plan::MAX_SCOPE_BYTES);
-        let writes: Vec<&str> = (0..16).map(|_| wide.as_str()).collect();
-        let checks: Vec<&str> = (0..16).map(|_| wide.as_str()).collect();
-        let text = build_prompt(&task("a", &writes, &checks));
-        assert!(text.len() <= MAX_PROMPT_BYTES, "{} bytes", text.len());
-        assert!(text.ends_with(TRUNCATED_MARKER));
-        assert!(text.starts_with("task: a\nrole: FORGE\n"));
-        // The obligations survive the cut because they precede the lists.
-        assert!(text.contains("scope violation"));
+    fn the_cap_counts_complete_utf8_bytes() {
+        let mut input = task("a", &[], &["cargo test"]);
+        let room = MAX_PROMPT_BYTES - build_prompt(&input).unwrap().len();
+        input.goal.push_str(&"x".repeat(room - "ş".len()));
+        input.goal.push('ş');
+        assert_eq!(build_prompt(&input).unwrap().len(), MAX_PROMPT_BYTES);
+        input.goal.push('ş');
+        assert!(matches!(
+            build_prompt(&input),
+            Err(DispatchError::PromptTooLarge { bytes, .. }) if bytes == MAX_PROMPT_BYTES + 2
+        ));
     }
 
     #[test]
     fn the_same_task_always_builds_the_same_prompt() {
-        let first = build_prompt(&task("a", &["src/a.rs", "src/b.rs"], &["cargo test"]));
-        let second = build_prompt(&task("a", &["src/a.rs", "src/b.rs"], &["cargo test"]));
+        let first = build_prompt(&task("a", &["src/a.rs", "src/b.rs"], &["cargo test"])).unwrap();
+        let second = build_prompt(&task("a", &["src/a.rs", "src/b.rs"], &["cargo test"])).unwrap();
         assert_eq!(first, second);
     }
 }

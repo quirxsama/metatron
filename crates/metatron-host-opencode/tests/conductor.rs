@@ -726,6 +726,31 @@ fn the_same_fixture_produces_identical_prompt_bytes() {
 }
 
 #[test]
+fn an_oversized_second_prompt_refuses_the_entire_wave() {
+    let mut source: serde_json::Value = serde_json::from_str(&plan_source(&[])).unwrap();
+    source["tasks"][1]["writes"] = json!(
+        (0..10)
+            .map(|index| format!("src/part-{index}-{}.rs", "w".repeat(950)))
+            .collect::<Vec<_>>()
+    );
+    let source = source.to_string();
+    let (_dir, mut runtime, plan) = run_fixture(&source);
+    let before = summarize(&runtime);
+    let host = FakeHost::default();
+    let result = dispatch_wave(&mut runtime, &plan, &profile(&source, None), &host, 0, None);
+    let error = result.unwrap_err();
+    assert_eq!(error.code(), metatron_host_opencode::CODE_PROMPT);
+    assert!(matches!(
+        &error,
+        DispatchError::PromptTooLarge { task, bytes } if task == "b" && *bytes > MAX_PROMPT_BYTES
+    ));
+    assert!(error.reserved().is_empty());
+    assert!(host.created().is_empty());
+    assert!(host.prompts().is_empty());
+    assert_eq!(summarize(&runtime), before);
+}
+
+#[test]
 fn a_reserve_failure_keeps_the_earlier_commitments_and_reports_them() {
     // Fill the checkpoint until exactly one reservation still fits. The fill is
     // one run-level approval whose actor carries the bytes, so the boundary can
