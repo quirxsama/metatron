@@ -1,4 +1,4 @@
-# Release checklist — 4.0.0 Community
+# Release checklist — Community
 
 Linux source-install release. Run every command from the repository root; paths in angle
 brackets are operator-supplied. The contracts are in `ARCHITECTURE.md` and `THREAT_MODEL.md`,
@@ -29,7 +29,7 @@ cargo fmt --all -- --check
 git diff --check
 ```
 
-Expected: every test target reports `test result: ok` with no failures (240 tests on
+Expected: every test target reports `test result: ok` with no failures (244 tests on
 2026-12-10; the count grows with new tests), and the last three commands exit 0. `clippy`
 writes nothing to stdout; cargo's `Checking ...` progress lines (only when it rebuilds) and
 its final `Finished ...` status line go to stderr. `fmt --check` and `git diff --check`
@@ -40,12 +40,12 @@ print nothing on either stream.
 ```sh
 sh scripts/release.sh --output dist
 cd dist && sha256sum -c SHA256SUMS && cd ..
-tar -tzf dist/metatron-4.0.0.tar.gz | grep -x metatron-4.0.0/LICENSE
+tar -tzf dist/metatron-<version>.tar.gz | grep -x metatron-<version>/LICENSE
 ```
 
-Expected: `Archive: dist/metatron-4.0.0.tar.gz (<bytes> bytes)` and
-`Checksum: dist/SHA256SUMS`, then `metatron-4.0.0.tar.gz: OK`, then the exact member
-`metatron-4.0.0/LICENSE`. A dirty worktree exits 1 and an unknown argument exits 2,
+Expected: `Archive: dist/metatron-<version>.tar.gz (<bytes> bytes)` and
+`Checksum: dist/SHA256SUMS`, then `metatron-<version>.tar.gz: OK`, then the exact member
+`metatron-<version>/LICENSE`. A dirty worktree exits 1 and an unknown argument exits 2,
 each with a plain message and no archive. The script reads the version from
 `[workspace.package]` and does not build, install, sign or use the network.
 
@@ -53,16 +53,16 @@ each with a plain message and no archive. The script reads the version from
 
 ```sh
 prefix=$(mktemp -d)
-tar -xzf dist/metatron-4.0.0.tar.gz -C "$prefix"
-cargo install --path "$prefix/metatron-4.0.0/crates/metatron-cli" \
+tar -xzf dist/metatron-<version>.tar.gz -C "$prefix"
+cargo install --path "$prefix/metatron-<version>/crates/metatron-cli" \
   --locked --offline --root "$prefix/install"
-cargo install --path "$prefix/metatron-4.0.0/crates/metatron-mcp" \
+cargo install --path "$prefix/metatron-<version>/crates/metatron-mcp" \
   --locked --offline --root "$prefix/install"
 export PATH="$prefix/install/bin:$PATH"
 command -v metatron metatron-mcp
 ```
 
-Expected: two `Installed package ... v4.0.0` lines, and both `metatron` and
+Expected: two `Installed package ... v<version>` lines, and both `metatron` and
 `metatron-mcp` resolve under `$prefix/install/bin`. `--offline` assumes the locked dependencies
 are already cached; the same install without it is unproven for this release.
 

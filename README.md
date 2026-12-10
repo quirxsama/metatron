@@ -5,7 +5,7 @@ Archangels, installed skills, dependency-aware task plans, bounded parallel exec
 independent verification. Metatron is the sole conductor; it is not a seventh worker.
 
 The [MIT-licensed](LICENSE) project has two entry points: the **Community**
-Rust workspace (`4.0.0`, source install on Linux) and the **3.0.0 portable
+Rust workspace (`4.1.0`, source install on Linux) and the **3.0.0 portable
 skill** with its Python helper. The portable install does not install or require the
 Rust binaries.
 

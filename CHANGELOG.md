@@ -1,5 +1,27 @@
 # Changelog
 
+## 4.1.0 — Journal-only sessions
+
+Adds a second session kind so an out-of-band tool can write the budget journal
+without touching dispatch state. No command changes and no checkpoint change.
+
+- **Journal-only session.** `Runtime::open_journal_only` opens a run that can
+  read a snapshot and write budget approvals and records, and refuses
+  `reserve`, `attest`, `report` and `control` with `journal_only_session`, so a
+  budget tool can no longer fence a live run. The ordinary `Runtime::open` and
+  `Runtime::create` paths are unchanged and still project the recovery fence on
+  their first write. A journal-only snapshot is fence-free: its `ready()` and
+  `unreconciled()` describe the journal, not the liveness of whoever is driving
+  the run, and must not be used to decide dispatch.
+- **Breaking change: `RuntimeError` is `#[non_exhaustive]`.** The new
+  `JournalOnly` variant made the enum match-visible, so this release takes the
+  break once explicitly instead of leaving every future variant breaking: a
+  downstream exhaustive match on `RuntimeError` must add a wildcard arm, and
+  downstream code can no longer construct its variants directly (the `From`
+  conversions still work). In-tree consumers already match with a wildcard and
+  their error codes are unchanged. A consumer pinned to `v4.0.0` keeps working
+  unchanged until it upgrades.
+
 ## 4.0.0 — Community budget journal and stable entry point
 
 First stable Community release of the Rust workspace. It keeps the 4.0.0-alpha.1 commands and

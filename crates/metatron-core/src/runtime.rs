@@ -43,11 +43,15 @@ impl Snapshot {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum RuntimeError {
     Store(StoreError),
     Lifecycle(LifecycleError),
     FieldTooLarge,
     ReservedAction,
+    /// The call needs dispatch, attestation or reporting authority this
+    /// journal-only session does not hold.
+    JournalOnly,
 }
 
 impl fmt::Display for RuntimeError {
@@ -59,6 +63,7 @@ impl fmt::Display for RuntimeError {
                 f.write_str("run identity or observation exceeds the field limit")
             }
             Self::ReservedAction => f.write_str("persistence acknowledgements are internal"),
+            Self::JournalOnly => f.write_str("journal_only_session"),
         }
     }
 }
@@ -68,7 +73,7 @@ impl std::error::Error for RuntimeError {
         match self {
             Self::Store(err) => Some(err),
             Self::Lifecycle(err) => Some(err),
-            Self::FieldTooLarge | Self::ReservedAction => None,
+            Self::FieldTooLarge | Self::ReservedAction | Self::JournalOnly => None,
         }
     }
 }
@@ -133,6 +138,15 @@ pub struct Runtime {
     context: RunContext,
     object_format: ObjectFormat,
     acknowledged: Option<Checkpoint>,
+    session: Session,
+}
+
+/// What a session may do. Only a live session may supervise host effects; a
+/// journal-only session may append budget facts and nothing else.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Session {
+    Live,
+    JournalOnly,
 }
 
 impl Runtime {
@@ -161,6 +175,46 @@ impl Runtime {
             context,
             object_format,
             acknowledged: None,
+            session: Session::Live,
+        }
+    }
+
+    /// Open a session that may append budget facts to the journal and nothing
+    /// else. This is the session a Pro CLI uses to approve or record budget
+    /// while another driver supervises the run.
+    ///
+    /// The session holds no authority of its own: [`Runtime::reserve`],
+    /// [`Runtime::attest`], [`Runtime::report`] and [`Runtime::control`] are
+    /// refused with `journal_only_session`, so it can never dispatch, attest a
+    /// trusted observation or report for a worker. [`Runtime::snapshot`] and the
+    /// budget writes stay available, and the snapshot reports the revision that
+    /// is actually persisted: no recovery fence is projected on this path.
+    ///
+    /// Because that snapshot is fence-free, its `ready()` and `unreconciled()`
+    /// describe the journal as written, not the liveness of whoever is driving
+    /// the run. They must never be used to decide dispatch: only the live
+    /// driver's fenced snapshot carries that authority.
+    ///
+    /// This is safe beside a live driver even though both write the same
+    /// journal. Every write, here and there, is a compare-and-set on the
+    /// persisted revision, so a budget record can only be appended to the state
+    /// it read and can never overwrite a fact it did not see. A journal-only
+    /// write appends no `RecoveryStarted` fence, so it does not revoke the live
+    /// driver's dispatch authority; the live driver keeps supervising, and if
+    /// this session's write moved the revision underneath it, it receives the
+    /// ordinary [`StoreError::Conflict`] and re-replays. The fence stays the
+    /// live driver's alone, and no recorded event is lost either way.
+    pub fn open_journal_only(
+        store: CheckpointStore,
+        context: RunContext,
+        object_format: ObjectFormat,
+    ) -> Self {
+        Self {
+            store,
+            context,
+            object_format,
+            acknowledged: None,
+            session: Session::JournalOnly,
         }
     }
 
@@ -171,6 +225,7 @@ impl Runtime {
     /// Atomically charge dispatch and acknowledge persistence. Do not submit
     /// host work if this returns an error, including uncertain publication.
     pub fn reserve(&mut self, expected: Revision, task: &str) -> Result<Committed<Reservation>> {
+        self.require_live()?;
         self.update(expected, |run| {
             let reservation = run.reserve(task)?;
             run.apply_trusted(TrustedAction::ReservationPersisted(reservation.clone()))?;
@@ -181,6 +236,7 @@ impl Runtime {
     /// Publish a ledger-only control at the expected revision. The caller must
     /// authorize the request; this method does not dispatch or stop workers.
     pub fn control(&mut self, expected: Revision, intent: ControlIntent) -> Result<Committed<()>> {
+        self.require_live()?;
         let action = match intent {
             ControlIntent::Pause => TrustedAction::Pause,
             ControlIntent::Resume => TrustedAction::Resume,
@@ -198,6 +254,7 @@ impl Runtime {
         expected: Revision,
         observation: Attestation,
     ) -> Result<Committed<()>> {
+        self.require_live()?;
         self.update(expected, |run| {
             let action = observation.0;
             if matches!(action, TrustedAction::ReservationPersisted(_)) {
@@ -214,6 +271,7 @@ impl Runtime {
         expected: Revision,
         input: AuthenticatedReport,
     ) -> Result<Committed<()>> {
+        self.require_live()?;
         self.update(expected, |run| {
             check_worker(&input.report.worker)?;
             Ok(run.report(&input.observed, input.report)?)
@@ -246,7 +304,6 @@ impl Runtime {
 
     fn replay(&self, checkpoint: Checkpoint) -> Result<Snapshot> {
         bounded(&[&self.context.run_id])?;
-        let exact_live = self.acknowledged.as_ref() == Some(&checkpoint);
         let mut run = Run::replay(checkpoint.clone(), self.context.clone(), self.object_format)?;
         let revision = revision(&run);
         for event in run.events() {
@@ -257,10 +314,31 @@ impl Runtime {
         // A replayed journal must fit the hard limit; the control reserve is
         // enforced when new records are admitted.
         hard_capacity(&checkpoint, &run)?;
-        if !exact_live {
-            run.start_recovery()?;
+        match self.session {
+            // A live session that is not publishing the checkpoint it just
+            // re-read fences every attempt the journal left open: that fence is
+            // what revokes the authority of a crashed session.
+            Session::Live => {
+                if self.acknowledged.as_ref() != Some(&checkpoint) {
+                    run.start_recovery()?;
+                }
+            }
+            // A journal-only session appends budget facts only, so it projects
+            // no fence and never persists one. Faking liveness through
+            // `acknowledged` would be the other way to suppress the fence, but
+            // that field records a live session's own publication and a
+            // journal-only session must not hold it; branching on the mode keeps
+            // the refusal explicit instead of granting dispatch authority.
+            Session::JournalOnly => {}
         }
         Ok(Snapshot { revision, run })
+    }
+
+    fn require_live(&self) -> Result<()> {
+        match self.session {
+            Session::Live => Ok(()),
+            Session::JournalOnly => Err(RuntimeError::JournalOnly),
+        }
     }
 
     fn update<T>(
@@ -319,7 +397,12 @@ impl Runtime {
     ) -> Result<Committed<T>> {
         match published {
             Ok((outcome, checkpoint)) => {
-                self.acknowledged = Some(checkpoint);
+                // Only a live session records the checkpoint it published. The
+                // marker means "this live session's last write is on disk", and
+                // a journal-only session never earns it.
+                if self.session == Session::Live {
+                    self.acknowledged = Some(checkpoint);
+                }
                 Ok(outcome)
             }
             Err(err @ StoreError::DurabilityUncertain(_)) => {
@@ -717,6 +800,36 @@ mod tests {
             runtime.context.clone(),
             runtime.object_format,
         )
+    }
+
+    fn journal_only(directory: &tempfile::TempDir, runtime: &Runtime) -> Runtime {
+        Runtime::open_journal_only(
+            CheckpointStore::new(directory.path()).unwrap(),
+            runtime.context.clone(),
+            runtime.object_format,
+        )
+    }
+
+    fn checkpoint_bytes(directory: &tempfile::TempDir) -> Vec<u8> {
+        std::fs::read(directory.path().join("checkpoint.json")).unwrap()
+    }
+
+    fn recovery_events(run: &Run) -> usize {
+        run.events()
+            .iter()
+            .filter(|event| event.kind == EventKind::RecoveryStarted)
+            .count()
+    }
+
+    fn assert_journal_only(result: Result<()>, directory: &tempfile::TempDir, before: &[u8]) {
+        let err = result.unwrap_err();
+        assert!(matches!(err, RuntimeError::JournalOnly));
+        assert_eq!(err.to_string(), "journal_only_session");
+        assert_eq!(
+            checkpoint_bytes(directory),
+            before,
+            "a refused call must not touch the checkpoint"
+        );
     }
 
     fn worker(label: char) -> WorkerIdentity {
@@ -2565,5 +2678,245 @@ mod tests {
             &[reservation.attempt].into(),
             "cancel records no reconciliation"
         );
+    }
+
+    #[test]
+    fn journal_only_budget_write_appends_no_recovery_fence_and_keeps_dispatch_authority() {
+        let (directory, mut live) = runtime_with(2, 4, &[("a", false), ("b", false)]);
+        let a = live.reserve(0, "a").unwrap();
+
+        // Both budget writes are allowed for a journal-only session, each
+        // appends exactly one event, and neither persists a recovery fence.
+        let mut journal = journal_only(&directory, &live);
+        let ceiling = budget_ceiling("USD", u64::MAX, u64::MAX, u64::MAX, u32::MAX);
+        let frozen = journal
+            .approve_budget(
+                a.revision,
+                budget_approval("a", ceiling, budget_estimate(0, 0, 0)),
+            )
+            .unwrap()
+            .revision;
+        assert_eq!(frozen, a.revision + 1, "one approval, no fence");
+        let after_approval = journal.snapshot().unwrap();
+        assert_eq!(after_approval.revision(), frozen);
+        assert_eq!(recovery_events(after_approval.run()), 0);
+
+        // The Pro CLI records spend against the revision it just wrote. The
+        // record appends exactly that one event and no recovery fence.
+        let recorded = journal
+            .record_budget(frozen, zero_record("a", "USD"))
+            .unwrap()
+            .revision;
+        assert_eq!(recorded, frozen + 1, "one budget event, no fence");
+        let snapshot = journal.snapshot().unwrap();
+        assert_eq!(
+            snapshot.revision(),
+            recorded,
+            "the snapshot reports the persisted revision"
+        );
+        assert_eq!(snapshot.events().len(), recorded as usize);
+        assert_eq!(
+            snapshot.run().events().len(),
+            recorded as usize,
+            "no fence is projected even in memory"
+        );
+        assert_eq!(recovery_events(snapshot.run()), 0);
+        assert!(snapshot.run().unreconciled().is_empty());
+        assert!(matches!(
+            snapshot.run().events().last().unwrap().kind,
+            EventKind::BudgetRecorded(_)
+        ));
+        // The run is still dispatchable: `a` holds the only open slot and `b`
+        // is the next ready task.
+        assert_eq!(snapshot.run().ready(), vec!["b"]);
+
+        // A live driver opened after the write fences as usual, reconciles, and
+        // still dispatches. The journal-only write took no authority from it.
+        let mut driver = reopen(&directory, &journal);
+        let projection = driver.snapshot().unwrap();
+        assert_eq!(
+            projection.revision(),
+            recorded,
+            "a live driver projects the fence without persisting it"
+        );
+        assert_eq!(
+            projection.run().unreconciled(),
+            &[a.value.attempt.clone()].into()
+        );
+        let reconciled = driver
+            .attest(
+                recorded,
+                Attestation(TrustedAction::ReconcileActive {
+                    attempt: a.value.attempt.clone(),
+                    worker: worker('a'),
+                }),
+            )
+            .unwrap()
+            .revision;
+        assert_eq!(reconciled, recorded + 2, "the fence and the reconciliation");
+        let snapshot = driver.snapshot().unwrap();
+        assert_eq!(snapshot.run().ready(), vec!["b"]);
+        let reserved = driver.reserve(reconciled, "b").unwrap().revision;
+        assert_eq!(
+            reserved,
+            reconciled + 2,
+            "the reservation and its acknowledgement"
+        );
+        assert_eq!(driver.snapshot().unwrap().run().occupied_slots(), 2);
+    }
+
+    #[test]
+    fn journal_only_refuses_authority_calls_and_leaves_the_checkpoint_byte_identical() {
+        let (directory, live) = fixture();
+        let mut journal = journal_only(&directory, &live);
+        let before = checkpoint_bytes(&directory);
+
+        let report = AuthenticatedReport {
+            observed: worker('a'),
+            report: WorkerReport {
+                attempt: AttemptId {
+                    run_id: "run".into(),
+                    task: "a".into(),
+                    number: 1,
+                },
+                worker: worker('a'),
+                artifact: "candidate".into(),
+                usage: Usage::Unknown,
+            },
+        };
+
+        assert_journal_only(journal.reserve(0, "a").map(|_| ()), &directory, &before);
+        assert_journal_only(
+            journal
+                .attest(
+                    0,
+                    Attestation(TrustedAction::Approve {
+                        task: Some("b".into()),
+                        approval: "start".into(),
+                        actor: "operator".into(),
+                    }),
+                )
+                .map(|_| ()),
+            &directory,
+            &before,
+        );
+        assert_journal_only(journal.report(0, report).map(|_| ()), &directory, &before);
+        assert_journal_only(
+            journal.control(0, ControlIntent::Pause).map(|_| ()),
+            &directory,
+            &before,
+        );
+
+        // The refusals left the run exactly as it was.
+        let snapshot = journal.snapshot().unwrap();
+        assert_eq!(snapshot.revision(), 0);
+        assert_eq!(recovery_events(snapshot.run()), 0);
+    }
+
+    #[test]
+    fn a_live_session_still_fences_on_its_first_write() {
+        let (directory, mut live) = fixture();
+        let a = live.reserve(0, "a").unwrap();
+        assert_eq!(live.snapshot().unwrap().revision(), a.revision);
+        assert_eq!(recovery_events(live.snapshot().unwrap().run()), 0);
+
+        // Regression pin: the fresh live session's first write persists the
+        // fence beside its own event, so the revision advances by two.
+        let mut fresh = reopen(&directory, &live);
+        let paused = fresh
+            .control(a.revision, ControlIntent::Pause)
+            .unwrap()
+            .revision;
+        assert_eq!(
+            paused,
+            a.revision + 2,
+            "the fence and the pause are both persisted"
+        );
+        let snapshot = fresh.snapshot().unwrap();
+        assert_eq!(snapshot.revision(), paused);
+        assert_eq!(recovery_events(snapshot.run()), 1);
+        assert_eq!(snapshot.run().unreconciled(), &[a.value.attempt].into());
+    }
+
+    #[test]
+    fn a_journal_only_write_beside_a_live_driver_conflicts_then_a_fresh_replay_succeeds() {
+        let (directory, mut live) = fixture();
+        let ceiling = budget_ceiling("USD", u64::MAX, u64::MAX, u64::MAX, u32::MAX);
+        let a = live.reserve(0, "a").unwrap();
+        let frozen = live
+            .approve_budget(
+                a.revision,
+                budget_approval("a", ceiling, budget_estimate(0, 0, 0)),
+            )
+            .unwrap()
+            .revision;
+
+        let mut journal = journal_only(&directory, &live);
+        let recorded = journal
+            .record_budget(frozen, maximal_record("a", "USD"))
+            .unwrap()
+            .revision;
+        assert_eq!(recorded, frozen + 1);
+        let after_journal = checkpoint_bytes(&directory);
+
+        // The driver's stale write is refused by the ordinary compare-and-set
+        // and the journal keeps the events the journal-only session appended.
+        assert!(matches!(
+            live.control(frozen, ControlIntent::Pause),
+            Err(RuntimeError::Store(StoreError::Conflict))
+        ));
+        assert_eq!(checkpoint_bytes(&directory), after_journal);
+
+        // A fresh replay sees every fact, fences once, and commits again.
+        let mut driver = reopen(&directory, &live);
+        let projection = driver.snapshot().unwrap();
+        assert_eq!(projection.revision(), recorded);
+        assert_eq!(
+            projection.run().budget_status().recorded,
+            BudgetTotals {
+                cost_micros: u64::MAX,
+                input_tokens: u64::MAX,
+                output_tokens: u64::MAX,
+            },
+            "the journal-only record survived the driver's conflict"
+        );
+        assert_eq!(
+            projection.run().unreconciled(),
+            &[a.value.attempt.clone()].into()
+        );
+        let paused = driver
+            .control(recorded, ControlIntent::Pause)
+            .unwrap()
+            .revision;
+        assert_eq!(paused, recorded + 2, "the fence and the pause");
+
+        let snapshot = driver.snapshot().unwrap();
+        assert_eq!(snapshot.revision(), paused);
+        let sequences: Vec<u64> = snapshot
+            .run()
+            .events()
+            .iter()
+            .map(|event| event.sequence)
+            .collect();
+        assert_eq!(
+            sequences,
+            (1..=paused).collect::<Vec<_>>(),
+            "every event is present and the sequence stays monotonic"
+        );
+        assert_eq!(recovery_events(snapshot.run()), 1);
+        assert_eq!(
+            snapshot.run().budget_status().recorded,
+            BudgetTotals {
+                cost_micros: u64::MAX,
+                input_tokens: u64::MAX,
+                output_tokens: u64::MAX,
+            }
+        );
+
+        // The journal-only session's own view stays current and adds no fence of
+        // its own: the single fence present is the live driver's.
+        let journal_view = journal.snapshot().unwrap();
+        assert_eq!(journal_view.revision(), paused);
+        assert_eq!(recovery_events(journal_view.run()), 1);
     }
 }
