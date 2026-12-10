@@ -10,13 +10,16 @@
 
 use std::{
     cell::RefCell,
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
 use metatron_core::{
-    lifecycle::{ObjectFormat, RunContext, TrustedAction},
+    lifecycle::{
+        AttemptId, EventKind, ObjectFormat, Run, RunContext, TaskState, TrustedAction, WorkerExit,
+    },
     plan::ValidatedPlan,
     routing::{
         preset::Preset,
@@ -27,8 +30,10 @@ use metatron_core::{
     store::{CheckpointStore, StoreError},
 };
 use metatron_host_opencode::{
-    Admission, DispatchError, Host, HostError, MAX_PROMPT_BYTES, ModelRef, Prompt, ReservedTask,
-    SessionId, SessionSpec, SessionState, WaveReport, dispatch_wave,
+    Admission, DispatchError, ExecutionOutcome, Host, HostError, MAX_PROMPT_BYTES, ModelRef,
+    OperatorNeed, OperatorReason, Prompt, ReconcileOutcome, ReconcileReport, ReconciledAttempt,
+    ReportedCost, ReservedTask, SessionClock, SessionId, SessionSpec, SessionState, SpawnRecord,
+    WaveReport, dispatch_wave, reconcile,
 };
 use serde_json::json;
 
@@ -227,8 +232,68 @@ struct FakeInner {
     created: Vec<SessionSpec>,
     models: Vec<(SessionId, ModelRef)>,
     prompts: Vec<(SessionId, String)>,
+    states: BTreeMap<String, View>,
+    state_calls: Vec<SessionId>,
+    unreachable: bool,
     fail_create_at: Option<usize>,
     fail_prompt_at: Option<usize>,
+    fail_state_at: Option<usize>,
+}
+
+/// What the fake host's own view of one session says.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum View {
+    /// A session that is working: `busy` is newer than `idle` and no outcome is
+    /// recorded, so [`SessionState::terminal_outcome`] is `None`.
+    #[default]
+    Live,
+    /// An idle session with no outcome. It is known to the host, but "never
+    /// started" and "finished without a settlement" cannot be told apart.
+    Idle,
+    /// A confirmed idle session with a terminal outcome.
+    Terminal(ExecutionOutcome),
+}
+
+fn view_state(session: &SessionId, view: &View) -> SessionState {
+    let (outcome, time) = match view {
+        View::Live => (
+            None,
+            SessionClock {
+                created: Some(1),
+                updated: Some(2),
+                busy: Some(2),
+                idle: Some(1),
+            },
+        ),
+        View::Idle => (
+            None,
+            SessionClock {
+                created: Some(1),
+                updated: Some(2),
+                busy: Some(1),
+                idle: Some(2),
+            },
+        ),
+        View::Terminal(outcome) => (
+            Some(outcome.clone()),
+            SessionClock {
+                created: Some(1),
+                updated: Some(3),
+                busy: Some(2),
+                idle: Some(3),
+            },
+        ),
+    };
+    SessionState {
+        id: session.as_str().to_owned(),
+        model: None,
+        cost: ReportedCost::Unavailable,
+        tokens: None,
+        outcome,
+        project_id: None,
+        directory: Some(WORKTREE.to_owned()),
+        time,
+    }
 }
 
 /// Records every host call and synthesises the host's answers.
@@ -249,6 +314,23 @@ impl FakeHost {
         self.inner.get_mut().fail_prompt_at = Some(index);
     }
 
+    fn fail_state_at(&mut self, index: usize) {
+        self.inner.get_mut().fail_state_at = Some(index);
+    }
+
+    /// Answer every later `state` call with a transport failure.
+    fn unreachable(&mut self) {
+        self.inner.get_mut().unreachable = true;
+    }
+
+    /// Set the session view the host reports for `state`.
+    fn view(&mut self, session: &SessionId, view: View) {
+        self.inner
+            .get_mut()
+            .states
+            .insert(session.as_str().to_owned(), view);
+    }
+
     fn created(&self) -> Vec<SessionSpec> {
         self.inner.borrow().created.clone()
     }
@@ -259,6 +341,10 @@ impl FakeHost {
 
     fn prompts(&self) -> Vec<(SessionId, String)> {
         self.inner.borrow().prompts.clone()
+    }
+
+    fn state_calls(&self) -> Vec<SessionId> {
+        self.inner.borrow().state_calls.clone()
     }
 }
 
@@ -306,6 +392,21 @@ impl Host for FakeHost {
             session_id: Some(session.to_string()),
             seq: Some(index as u64),
         })
+    }
+
+    fn state(&self, session: &SessionId) -> Result<SessionState, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let index = inner.state_calls.len();
+        if inner.unreachable || inner.fail_state_at == Some(index) {
+            return Err(HostError::Status { status: 503 });
+        }
+        inner.state_calls.push(session.clone());
+        let view = inner
+            .states
+            .get(session.as_str())
+            .cloned()
+            .unwrap_or_default();
+        Ok(view_state(session, &view))
     }
 }
 
@@ -418,6 +519,7 @@ fn a_host_failure_after_a_reservation_keeps_it() {
             task,
             session,
             error,
+            ambiguity,
             reserved,
         } => {
             assert_eq!(task, "b");
@@ -426,6 +528,10 @@ fn a_host_failure_after_a_reservation_keeps_it() {
                 Some(&SessionId::derive(&[RUN_ID, "b", "1"]))
             );
             assert!(matches!(error, HostError::Status { status: 500 }));
+            assert!(
+                matches!(ambiguity, SpawnRecord::Recorded),
+                "the journal must state that the host may have acted"
+            );
             assert_eq!(reserved.len(), 1);
         }
         other => panic!("expected a host error, got {other:?}"),
@@ -438,6 +544,13 @@ fn a_host_failure_after_a_reservation_keeps_it() {
         "the reservation made before the host failure stays committed"
     );
     assert_eq!(snapshot.run().dispatches(), 2);
+    assert!(
+        snapshot.run().events().iter().any(|event| matches!(
+            &event.kind,
+            EventKind::Trusted(TrustedAction::SpawnAmbiguous(id)) if id.task == "b"
+        )),
+        "the ambiguous spawn is in the journal, not only in the report"
+    );
 }
 
 #[test]
@@ -456,6 +569,7 @@ fn a_prompt_failure_also_keeps_the_reservation() {
             task,
             session,
             error,
+            ambiguity,
             reserved,
         } => {
             assert_eq!(task, "a");
@@ -464,6 +578,10 @@ fn a_prompt_failure_also_keeps_the_reservation() {
                 Some(&SessionId::derive(&[RUN_ID, "a", "1"]))
             );
             assert!(matches!(error, HostError::Timeout));
+            assert!(
+                matches!(ambiguity, SpawnRecord::Recorded),
+                "a transport failure may still have reached the host"
+            );
             assert!(reserved.is_empty(), "the failed task is not in the prefix");
         }
         other => panic!("expected a host error, got {other:?}"),
@@ -609,4 +727,366 @@ fn a_reserve_failure_keeps_the_earlier_commitments_and_reports_them() {
         "the committed reservation survives the failed one"
     );
     assert_eq!(snapshot.run().dispatches(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Crash boundaries
+// ---------------------------------------------------------------------------
+
+/// The same store, opened as a fresh live session.
+///
+/// This is the boundary a crash leaves: the old driver is gone, and the new one
+/// has published nothing, so its first snapshot projects the recovery fence.
+fn reopen(dir: &StateDir, runtime: Runtime) -> Runtime {
+    drop(runtime);
+    Runtime::open(
+        CheckpointStore::new(dir.path()).expect("store"),
+        context(),
+        ObjectFormat::Sha1,
+    )
+}
+
+/// Reservations the journal holds for one task, across all attempts.
+fn reservations(run: &Run, task: &str) -> usize {
+    run.events()
+        .iter()
+        .filter(|event| {
+            matches!(
+                &event.kind,
+                EventKind::Reserved(reservation) if reservation.attempt.task == task
+            )
+        })
+        .count()
+}
+
+/// The create spec the conductor would send for one task's session.
+fn spec_for(session: &SessionId, task: &str) -> SessionSpec {
+    let mut spec = SessionSpec::new(
+        session.clone(),
+        WORKTREE,
+        ModelRef::new(BACKEND, "default"),
+        Vec::new(),
+    );
+    spec.title = Some(format!("metatron: {task}"));
+    spec
+}
+
+/// Everything a no-write assertion needs from one snapshot.
+#[derive(Debug, PartialEq)]
+struct RunSummary {
+    revision: u64,
+    occupied: usize,
+    dispatches: usize,
+    ready: Vec<String>,
+    unreconciled: Vec<AttemptId>,
+    states: Vec<(String, TaskState)>,
+    events: usize,
+}
+
+fn summarize(runtime: &Runtime) -> RunSummary {
+    let snapshot = runtime.snapshot().expect("snapshot");
+    let run = snapshot.run();
+    RunSummary {
+        revision: snapshot.revision(),
+        occupied: run.occupied_slots(),
+        dispatches: run.dispatches(),
+        ready: run.ready().into_iter().map(str::to_owned).collect(),
+        unreconciled: run.unreconciled().iter().cloned().collect(),
+        states: ["a", "b"]
+            .into_iter()
+            .map(|task| (task.to_owned(), run.state(task).expect("state")))
+            .collect(),
+        events: run.events().len(),
+    }
+}
+
+fn attempt(task: &str, number: u8) -> AttemptId {
+    AttemptId {
+        run_id: RUN_ID.into(),
+        task: task.into(),
+        number,
+    }
+}
+
+#[test]
+fn a_crash_after_reserve_before_create_reconciles_to_an_operator_need() {
+    let source = plan_source(&[]);
+    let (dir, mut runtime, _plan) = run_fixture(&source);
+    let revision = runtime.snapshot().expect("snapshot").revision();
+    let reserved = runtime.reserve(revision, "a").expect("reserve commits");
+    let attempt = reserved.value.attempt.clone();
+    let session = SessionId::for_attempt(&attempt);
+
+    let mut runtime = reopen(&dir, runtime);
+    {
+        let snapshot = runtime.snapshot().expect("snapshot");
+        assert!(
+            snapshot.run().unreconciled().contains(&attempt),
+            "reopening an open attempt fences it"
+        );
+    }
+
+    let mut host = FakeHost::default();
+    host.view(&session, View::Idle);
+    let report = reconcile(&mut runtime, &host).expect("reconcile runs");
+
+    assert!(report.reconciled.is_empty());
+    assert_eq!(
+        report.needs_operator,
+        vec![OperatorNeed {
+            attempt: attempt.clone(),
+            reason: OperatorReason::AmbiguousOutcome,
+        }],
+        "an idle session without an outcome is not this pass's decision"
+    );
+    assert_eq!(report.revision, reserved.revision, "nothing was written");
+
+    let snapshot = runtime.snapshot().expect("snapshot");
+    let run = snapshot.run();
+    assert_eq!(run.dispatches(), 1, "no second reservation was created");
+    assert_eq!(run.occupied_slots(), 1);
+    assert_eq!(reservations(run, "a"), 1);
+    assert!(!run.ready().contains(&"a"));
+    assert!(host.created().is_empty(), "reconcile starts nothing");
+    assert!(host.prompts().is_empty());
+    assert_eq!(host.state_calls(), vec![session]);
+}
+
+#[test]
+fn a_crash_after_create_before_prompt_resumes_the_live_session() {
+    let source = plan_source(&[]);
+    let (dir, mut runtime, _plan) = run_fixture(&source);
+    let revision = runtime.snapshot().expect("snapshot").revision();
+    let reserved = runtime.reserve(revision, "a").expect("reserve commits");
+    let attempt = reserved.value.attempt.clone();
+    let session = SessionId::for_attempt(&attempt);
+
+    let mut host = FakeHost::default();
+    host.create_session(&spec_for(&session, "a"))
+        .expect("the host creates the session");
+
+    let mut runtime = reopen(&dir, runtime);
+    {
+        let snapshot = runtime.snapshot().expect("snapshot");
+        assert!(snapshot.run().unreconciled().contains(&attempt));
+    }
+    // The host proves the session exists; the journal never marked the spawn
+    // ambiguous because the crash came before any prompt was admitted.
+    host.view(&session, View::Live);
+    let report = reconcile(&mut runtime, &host).expect("reconcile runs");
+
+    assert_eq!(
+        report.reconciled,
+        vec![ReconciledAttempt {
+            attempt: attempt.clone(),
+            outcome: ReconcileOutcome::Resumed,
+        }]
+    );
+    assert_eq!(
+        report.needs_operator,
+        vec![OperatorNeed {
+            attempt: attempt.clone(),
+            reason: OperatorReason::AmbiguityUnrecorded,
+        }],
+        "the host acted while the journal carries no unsettled-spawn marker"
+    );
+    assert!(report.revision > reserved.revision, "the resume committed");
+
+    let snapshot = runtime.snapshot().expect("snapshot");
+    let run = snapshot.run();
+    assert_eq!(run.state("a").expect("state"), TaskState::Running);
+    assert!(run.unreconciled().is_empty(), "the fence is cleared");
+    assert_eq!(run.dispatches(), 1, "no second reservation was created");
+    assert_eq!(reservations(run, "a"), 1);
+    assert!(!run.ready().contains(&"a"));
+    assert_eq!(host.created().len(), 1, "reconcile creates no session");
+    assert!(host.prompts().is_empty(), "reconcile starts no turn");
+}
+
+#[test]
+fn a_crash_after_prompt_settles_the_observed_terminal_outcome() {
+    let source = plan_source(&[]);
+    let (dir, mut runtime, _plan) = run_fixture(&source);
+    let revision = runtime.snapshot().expect("snapshot").revision();
+    let reserved = runtime.reserve(revision, "a").expect("reserve commits");
+    let attempt = reserved.value.attempt.clone();
+    let session = SessionId::for_attempt(&attempt);
+
+    let mut host = FakeHost::default();
+    host.create_session(&spec_for(&session, "a"))
+        .expect("the host creates the session");
+    host.prompt(&session, &Prompt::text("work"))
+        .expect("the host admits the prompt");
+
+    let mut runtime = reopen(&dir, runtime);
+    host.view(&session, View::Terminal(ExecutionOutcome::Succeeded));
+    let report = reconcile(&mut runtime, &host).expect("reconcile runs");
+
+    assert_eq!(
+        report.reconciled,
+        vec![ReconciledAttempt {
+            attempt: attempt.clone(),
+            outcome: ReconcileOutcome::Stopped,
+        }]
+    );
+    assert!(
+        report.needs_operator.is_empty(),
+        "a confirmed terminal outcome is settled, not handed back"
+    );
+
+    let snapshot = runtime.snapshot().expect("snapshot");
+    let run = snapshot.run();
+    assert!(
+        run.events().iter().any(|event| matches!(
+            &event.kind,
+            EventKind::Trusted(TrustedAction::ReconcileStopped {
+                attempt: id,
+                outcome: WorkerExit::Completed,
+                ..
+            }) if id == &attempt
+        )),
+        "the terminal observation is in the journal"
+    );
+    assert_eq!(run.dispatches(), 1, "the task is not re-dispatched");
+    assert_eq!(reservations(run, "a"), 1);
+    assert!(!run.ready().contains(&"a"));
+    assert_eq!(host.created().len(), 1);
+    assert_eq!(host.prompts().len(), 1);
+}
+
+#[test]
+fn an_ambiguous_prompt_is_resumed_instead_of_retried() {
+    let source = plan_source(&[]);
+    let (_dir, mut runtime, plan) = run_fixture(&source);
+    let profile = profile(&source, None);
+    let mut host = FakeHost::default();
+    host.fail_prompt_at(0);
+
+    let error =
+        dispatch_wave(&mut runtime, &plan, &profile, &host, 0).expect_err("the first prompt fails");
+    match &error {
+        DispatchError::Host {
+            task, ambiguity, ..
+        } => {
+            assert_eq!(task, "a");
+            assert!(
+                matches!(ambiguity, SpawnRecord::Recorded),
+                "the journal records the unsettled spawn"
+            );
+        }
+        other => panic!("expected a host error, got {other:?}"),
+    }
+
+    let attempt = attempt("a", 1);
+    let session = SessionId::for_attempt(&attempt);
+    let before = runtime.snapshot().expect("snapshot");
+    assert!(
+        before.run().events().iter().any(|event| matches!(
+            &event.kind,
+            EventKind::Trusted(TrustedAction::SpawnAmbiguous(id)) if id == &attempt
+        )),
+        "the ambiguous spawn is in the journal"
+    );
+    assert_eq!(before.run().dispatches(), 1);
+
+    // The ambiguous spawn blocks the next wave before the host is consulted.
+    let blocked = dispatch_wave(&mut runtime, &plan, &profile, &host, 0)
+        .expect("an empty wave is not an error");
+    assert!(blocked.is_empty());
+    assert_eq!(host.created().len(), 1, "no session is created again");
+    assert_eq!(
+        host.prompts().len(),
+        0,
+        "the failed prompt was not recorded"
+    );
+
+    host.view(&session, View::Live);
+    let report = reconcile(&mut runtime, &host).expect("reconcile runs");
+    assert_eq!(
+        report.reconciled,
+        vec![ReconciledAttempt {
+            attempt: attempt.clone(),
+            outcome: ReconcileOutcome::Resumed,
+        }]
+    );
+    assert!(
+        report.needs_operator.is_empty(),
+        "the journal already carries the ambiguity marker"
+    );
+
+    let snapshot = runtime.snapshot().expect("snapshot");
+    let run = snapshot.run();
+    assert_eq!(run.state("a").expect("state"), TaskState::Running);
+    assert_eq!(run.dispatches(), 1, "the task is not retried");
+    assert_eq!(reservations(run, "a"), 1);
+    assert!(!run.ready().contains(&"a"));
+    assert_eq!(host.created().len(), 1);
+    assert_eq!(host.prompts().len(), 0);
+
+    // A second pass finds no candidate and rewrites nothing.
+    let again = reconcile(&mut runtime, &host).expect("reconcile runs");
+    assert!(again.reconciled.is_empty());
+    assert_eq!(again.revision, report.revision);
+}
+
+#[test]
+fn an_unreachable_host_writes_nothing_and_reports_the_need() {
+    let source = plan_source(&[]);
+    let (dir, mut runtime, _plan) = run_fixture(&source);
+    let revision = runtime.snapshot().expect("snapshot").revision();
+    let reserved = runtime.reserve(revision, "a").expect("reserve commits");
+    let attempt = reserved.value.attempt.clone();
+
+    let mut runtime = reopen(&dir, runtime);
+    let mut host = FakeHost::default();
+    host.fail_state_at(0);
+
+    let before = summarize(&runtime);
+    let report = reconcile(&mut runtime, &host).expect("reconcile runs");
+    let after = summarize(&runtime);
+
+    assert_eq!(before, after, "an unreachable host changes nothing");
+    assert_eq!(report.revision, before.revision);
+    assert!(report.reconciled.is_empty());
+    assert_eq!(
+        report.needs_operator,
+        vec![OperatorNeed {
+            attempt: attempt.clone(),
+            reason: OperatorReason::HostUnavailable,
+        }]
+    );
+
+    // A host that stays unreachable is classified the same way, forever: this
+    // need is durable, not a one-shot failure.
+    host.unreachable();
+    let again = reconcile(&mut runtime, &host).expect("reconcile runs");
+    assert_eq!(again, report);
+    assert_eq!(summarize(&runtime), before, "still nothing written");
+}
+
+#[test]
+fn reconciling_the_same_journal_twice_reaches_the_same_classification() {
+    let source = plan_source(&[]);
+    let (dir, mut runtime, _plan) = run_fixture(&source);
+    let revision = runtime.snapshot().expect("snapshot").revision();
+    let reserved = runtime.reserve(revision, "a").expect("reserve commits");
+    let session = SessionId::for_attempt(&reserved.value.attempt);
+
+    let mut runtime = reopen(&dir, runtime);
+    let mut host = FakeHost::default();
+    host.view(&session, View::Idle);
+
+    let before = summarize(&runtime);
+    let first: ReconcileReport = reconcile(&mut runtime, &host).expect("first reconcile");
+    let second: ReconcileReport = reconcile(&mut runtime, &host).expect("second reconcile");
+    let after = summarize(&runtime);
+
+    assert_eq!(first, second, "the same journal yields the same report");
+    assert_eq!(before, after, "a no-op reconcile writes nothing");
+    assert_eq!(first.needs_operator.len(), 1);
+    assert_eq!(
+        host.state_calls().len(),
+        2,
+        "each pass consults the host once"
+    );
 }

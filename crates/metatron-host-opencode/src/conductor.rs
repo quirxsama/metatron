@@ -5,7 +5,29 @@
 //! [`Runtime::reserve`] had no production caller. [`dispatch_wave`] closes that
 //! gap for exactly one wave and stops: it does not schedule a second wave, does
 //! not follow a turn to its terminal state, does not verify, report, integrate or
-//! release anything, and never retries.
+//! release anything, and never retries. [`reconcile`] is the only other effect:
+//! it asks the host what it already knows about the attempts the journal leaves
+//! fenced or ambiguous, and settles or resumes only what that answer proves.
+//!
+//! # At most once, never exactly once
+//!
+//! This module does not claim exactly-once execution, because the host does not
+//! offer it: a request can be delivered while its answer is lost, and a session
+//! can outlive the driver that created it. What it does offer is narrower and
+//! true:
+//!
+//! 1. A reservation is durable before any host side effect.
+//! 2. The host session id is [`SessionId::for_attempt`] of the attempt id, so the
+//!    binding between a journal attempt and a host session is recoverable, not
+//!    guessed.
+//! 3. A spawn the conductor cannot confirm is marked as an unsettled spawn in the
+//!    journal ([`TrustedAction::SpawnAmbiguous`]) before the error is returned,
+//!    and an attempt that is fenced or ambiguous is refused further dispatch
+//!    until [`reconcile`] reads the host's own view or an operator decides.
+//!
+//! A task whose spawn could not be settled therefore stays fenced. It is not
+//! retried, not re-prompted and not abandoned implicitly; only [`reconcile`] or
+//! an operator action closes it.
 //!
 //! # The loop
 //!
@@ -103,6 +125,28 @@
 //!     a task declares at most 64 scopes of at most 1 KiB, which only a
 //!     pathological plan reaches, and a truncated wave is still durable work the
 //!     caller can see and settle.
+//! 11. **Reconciliation identity.** `WorkerIdentity::handle` is the session id the
+//!     host reports and `actor` is the run's backend, the same string this module
+//!     sends as the model provider. The pair is derived from the host's answer,
+//!     never claimed by a worker. Core defines `ReconcileStopped` for a
+//!     previously unbound reservation — `Run::bind` refuses a second identity —
+//!     and this pass may not emit a bare `Terminal`, so a fenced attempt that was
+//!     already resumed and later reports a terminal outcome is refused by the
+//!     journal and returned as `DispatchError::Reconcile` instead of being
+//!     settled on a guess. That is the one state this pass leaves unrecorded even
+//!     though the host answered.
+//! 12. **Candidate classification.** `Run` exposes no public accessor for the
+//!     ambiguous, bound or terminal flags, so candidates are classified from the
+//!     recorded events: a spawn is ambiguous when `SpawnAmbiguous` is recorded,
+//!     bound when `Bind` or either reconciliation event is recorded, and terminal
+//!     when `Terminal` or `ReconcileStopped` is recorded. Only the journal is
+//!     read; no state is re-derived.
+//! 13. **Missing ambiguity marker.** When the host reports a live session for an
+//!     attempt the journal never marked ambiguous, the spawn provably reached the
+//!     host while the journal's account is incomplete. The pass still resumes—
+//!     the binding is recoverable from the attempt id—and reports
+//!     [`OperatorReason::AmbiguityUnrecorded`] so the gap is visible instead of
+//!     silent.
 //!
 //! # Failure handling
 //!
@@ -112,28 +156,49 @@
 //! the wave the same way: the reservation is *not* undone, and the error carries
 //! the committed prefix plus the session of the task that failed.
 //!
+//! A host failure means the request may have been delivered. The conductor
+//! therefore records [`TrustedAction::SpawnAmbiguous`] for that attempt before
+//! returning, so the journal states "unsettled spawn" instead of leaving an
+//! unmarked open reservation, and the error says whether that record committed.
+//! If the record itself is refused — core allows one ambiguous spawn per attempt
+//! — the error carries both facts, because an attempt that the journal does not
+//! mark is exactly the one an operator must not treat as settled.
+//!
+//! # Reconciliation
+//!
+//! [`reconcile`] is the recovery pass. Its candidates are the attempts
+//! `Run::unreconciled` reports and the attempts the journal flags ambiguous that
+//! are still unbound with no terminal observation, in `AttemptId` order. For each
+//! one it asks [`Host::state`] and then does exactly one of three things: settles a
+//! confirmed terminal outcome, resumes a live session, or writes nothing and
+//! returns an [`OperatorNeed`] because the host cannot be consulted or its answer
+//! cannot be told apart from "never started". It never emits `Retry`, `Verify`,
+//! `Integrate`, `Terminal`, `SettleFailure`: host completion is an observation,
+//! not evidence of a result.
+//!
 //! # Bounds
 //!
-//! One host session and one prompt request per admitted task; no retries, no
-//! streams, no message reads. The prompt is bounded by [`MAX_PROMPT_BYTES`], and
-//! the wave size is bounded by the plan's `max_parallel`.
+//! One host session and one prompt request per admitted task in a wave, and one
+//! `state` read per reconciliation candidate. No retries, no streams, no message
+//! reads. The prompt is bounded by [`MAX_PROMPT_BYTES`], and the wave size is
+//! bounded by the plan's `max_parallel`.
 
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 use metatron_core::{
-    lifecycle::{Run, TaskState},
+    lifecycle::{AttemptId, EventKind, Run, TaskState, TrustedAction, WorkerExit, WorkerIdentity},
     plan::{Role, Task, ValidatedPlan},
     routing::{
         profile::ResolvedProfile,
         swarm::{self, Held},
     },
-    runtime::{Revision, Runtime, RuntimeError},
+    runtime::{Attestation, Revision, Runtime, RuntimeError},
 };
 
 use crate::{
     client::OpenCodeHost,
     error::HostError,
-    types::{Admission, ModelRef, Prompt, SessionId, SessionSpec, SessionState},
+    types::{Admission, ExecutionOutcome, ModelRef, Prompt, SessionId, SessionSpec, SessionState},
 };
 
 /// Stable wire code for a reservation the wave could not commit.
@@ -142,6 +207,8 @@ pub const CODE_RESERVE: &str = "routing.dispatch.reserve";
 pub const CODE_HOST: &str = "routing.dispatch.host";
 /// Stable wire code for a journal read that failed before any task was chosen.
 pub const CODE_SNAPSHOT: &str = "routing.dispatch.snapshot";
+/// Stable wire code for a reconciliation write the journal refused.
+pub const CODE_RECONCILE: &str = "routing.dispatch.reconcile";
 
 /// The largest prompt this module builds, in UTF-8 bytes.
 pub const MAX_PROMPT_BYTES: usize = 8 * 1024;
@@ -159,9 +226,10 @@ pub const TRUNCATED_MARKER: &str =
 
 /// The host seam the conductor drives.
 ///
-/// Three host operations are enough for one wave, and separating them from
-/// [`OpenCodeHost`] keeps the loop testable without a socket: a test supplies
-/// its own `Host` and records the calls. No other component is intercepted.
+/// Four host operations are enough for one wave plus one reconciliation, and
+/// separating them from [`OpenCodeHost`] keeps the loop testable without a
+/// socket: a test supplies its own `Host` and records the calls. No other
+/// component is intercepted.
 pub trait Host {
     /// Create the session for one attempt. Retrying the same
     /// [`SessionSpec::id`] must return the same session.
@@ -173,6 +241,10 @@ pub trait Host {
 
     /// Admit one prompt. The answer is an admission, not a result.
     fn prompt(&self, session: &SessionId, prompt: &Prompt) -> Result<Admission, HostError>;
+
+    /// The host's own view of the session. This is the reconciliation source:
+    /// outcome, token totals, advisory cost and the clock.
+    fn state(&self, session: &SessionId) -> Result<SessionState, HostError>;
 }
 
 impl Host for OpenCodeHost {
@@ -188,6 +260,10 @@ impl Host for OpenCodeHost {
 
     fn prompt(&self, session: &SessionId, prompt: &Prompt) -> Result<Admission, HostError> {
         OpenCodeHost::prompt(self, session, prompt)
+    }
+
+    fn state(&self, session: &SessionId) -> Result<SessionState, HostError> {
+        OpenCodeHost::state(self, session)
     }
 }
 
@@ -221,7 +297,147 @@ impl WaveReport {
     }
 }
 
-/// Why one wave stopped.
+/// The result of one reconciliation pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReconcileReport {
+    /// Attempts that were settled or resumed, in candidate order.
+    pub reconciled: Vec<ReconciledAttempt>,
+    /// Decisions the pass deliberately left to the operator, in candidate order.
+    pub needs_operator: Vec<OperatorNeed>,
+    /// Revision of the journal after the pass; the snapshot revision when
+    /// nothing was written.
+    pub revision: Revision,
+}
+
+/// One attempt the pass acted on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReconciledAttempt {
+    /// The attempt that was reconciled.
+    pub attempt: AttemptId,
+    /// What the pass did with it.
+    pub outcome: ReconcileOutcome,
+}
+
+/// What reconciliation did with one attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReconcileOutcome {
+    /// The host reports live work. The worker is bound and the fence cleared;
+    /// observation of the existing work resumes and nothing is started.
+    Resumed,
+    /// The host reports a confirmed terminal outcome. The worker is bound and
+    /// the outcome recorded; the task is not verified, integrated or retried.
+    Stopped,
+}
+
+impl ReconcileOutcome {
+    /// Stable machine-readable name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Resumed => "resumed",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
+impl fmt::Display for ReconcileOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A decision the conductor deliberately refuses to make.
+///
+/// Reconciliation reports one of these instead of guessing. It is not an error:
+/// the journal is unchanged and safe, and the decision belongs to an operator
+/// who can inspect the host directly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperatorNeed {
+    /// The attempt that needs the decision.
+    pub attempt: AttemptId,
+    /// Why this pass could not decide.
+    pub reason: OperatorReason,
+}
+
+/// Why reconciliation handed an attempt back to the operator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperatorReason {
+    /// The host could not be consulted, so nothing about the attempt is known.
+    /// The fence stays and no write is attempted.
+    HostUnavailable,
+    /// The host's answer cannot be told apart from "never started" and "finished
+    /// without a settlement" — for example an idle session with no outcome. The
+    /// pass writes nothing rather than settling or resuming on a guess.
+    AmbiguousOutcome,
+    /// The host proves the session exists, but the journal never marked the
+    /// spawn ambiguous. The pass resumes the work and reports the gap, because
+    /// the journal's account of an unsettled spawn is incomplete.
+    AmbiguityUnrecorded,
+}
+
+impl OperatorReason {
+    /// Stable machine-readable name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::HostUnavailable => "host_unavailable",
+            Self::AmbiguousOutcome => "ambiguous_outcome",
+            Self::AmbiguityUnrecorded => "ambiguity_unrecorded",
+        }
+    }
+}
+
+impl fmt::Display for OperatorReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// What the journal recorded about a failed host call's possibly-delivered
+/// request.
+///
+/// An `Err` from [`Host::create_session`] or [`Host::prompt`] does not prove the
+/// host did nothing: the request may have been delivered and only the answer
+/// lost. This value says whether that uncertainty reached the journal.
+#[derive(Debug)]
+pub enum SpawnRecord {
+    /// [`TrustedAction::SpawnAmbiguous`] is committed, so the journal states the
+    /// unsettled spawn and reconciliation will see it.
+    Recorded,
+    /// The journal refused the marker. The request may still have reached the
+    /// host, so the attempt must be treated as possibly acted on even though the
+    /// journal does not say so.
+    ///
+    /// Boxed so a failure report stays cheap to return.
+    Refused(Box<RuntimeError>),
+}
+
+impl SpawnRecord {
+    /// Stable machine-readable name.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Recorded => "recorded",
+            Self::Refused(_) => "refused",
+        }
+    }
+
+    /// The runtime's refusal, when the marker did not commit.
+    pub fn refusal(&self) -> Option<&RuntimeError> {
+        match self {
+            Self::Recorded => None,
+            Self::Refused(error) => Some(error),
+        }
+    }
+}
+
+impl fmt::Display for SpawnRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Recorded => f.write_str("recorded"),
+            Self::Refused(error) => write!(f, "not recorded: {error}"),
+        }
+    }
+}
+
+/// Why a dispatch wave or a reconciliation pass stopped.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum DispatchError {
@@ -254,9 +470,23 @@ pub enum DispatchError {
         session: Option<SessionId>,
         /// The host's own refusal.
         error: HostError,
+        /// What the journal recorded about the possibly-delivered request.
+        ambiguity: SpawnRecord,
         /// Reservations committed before the failure, in wave order. The failed
         /// task is not part of this prefix.
         reserved: Vec<ReservedTask>,
+    },
+    /// A reconciliation write was refused. The attempts reconciled earlier in
+    /// the same pass stay committed and are carried in the partial report,
+    /// together with the operator needs established before the failure.
+    Reconcile {
+        /// The attempt whose reconciliation write failed.
+        attempt: AttemptId,
+        /// The runtime's own refusal.
+        error: RuntimeError,
+        /// What the pass had committed before the failure. Its `revision` is
+        /// the last committed revision.
+        committed: Box<ReconcileReport>,
     },
 }
 
@@ -267,6 +497,7 @@ impl DispatchError {
             Self::Snapshot { .. } => CODE_SNAPSHOT,
             Self::Reserve { .. } => CODE_RESERVE,
             Self::Host { .. } => CODE_HOST,
+            Self::Reconcile { .. } => CODE_RECONCILE,
         }
     }
 
@@ -274,7 +505,7 @@ impl DispatchError {
     /// committing anything.
     pub fn reserved(&self) -> &[ReservedTask] {
         match self {
-            Self::Snapshot { .. } => &[],
+            Self::Snapshot { .. } | Self::Reconcile { .. } => &[],
             Self::Reserve { reserved, .. } | Self::Host { reserved, .. } => reserved,
         }
     }
@@ -284,6 +515,7 @@ impl DispatchError {
         match self {
             Self::Snapshot { .. } => None,
             Self::Reserve { task, .. } | Self::Host { task, .. } => Some(task),
+            Self::Reconcile { attempt, .. } => Some(attempt.task.as_str()),
         }
     }
 }
@@ -305,13 +537,25 @@ impl fmt::Display for DispatchError {
             Self::Host {
                 task,
                 error,
+                ambiguity,
                 reserved,
                 ..
             } => write!(
                 f,
-                "{}: task {task:?} failed on the host after {} committed reservation(s): {error}",
+                "{}: task {task:?} failed on the host after {} committed reservation(s): {error}; the ambiguous spawn was {ambiguity}",
                 CODE_HOST,
                 reserved.len()
+            ),
+            Self::Reconcile {
+                attempt,
+                error,
+                committed,
+            } => write!(
+                f,
+                "{}: attempt {:?} could not be reconciled after {} reconciled attempt(s): {error}",
+                CODE_RECONCILE,
+                attempt.task,
+                committed.reconciled.len()
             ),
         }
     }
@@ -320,7 +564,11 @@ impl fmt::Display for DispatchError {
 impl std::error::Error for DispatchError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Snapshot { error } | Self::Reserve { error, .. } => Some(error),
+            Self::Snapshot { error }
+            | Self::Reserve { error, .. }
+            | Self::Reconcile { error, .. } => Some(error),
+            // The ambiguity refusal, when there is one, is described by
+            // `Display`; a single `source` cannot carry both.
             Self::Host { error, .. } => Some(error),
         }
     }
@@ -412,22 +660,27 @@ pub fn dispatch_wave(
         revision = committed.revision;
 
         let session = SessionId::for_attempt(&committed.value.attempt);
+        let attempt = committed.value.attempt.clone();
         let spec = session_spec(&session, &worktree, &backend, task_id);
         if let Err(error) = host.create_session(&spec) {
+            let ambiguity = record_spawn_ambiguity(runtime, revision, &attempt);
             return Err(DispatchError::Host {
                 task: task_id.clone(),
                 session: Some(session),
                 error,
+                ambiguity,
                 reserved,
             });
         }
 
         let prompt = Prompt::text(text);
         if let Err(error) = host.prompt(&session, &prompt) {
+            let ambiguity = record_spawn_ambiguity(runtime, revision, &attempt);
             return Err(DispatchError::Host {
                 task: task_id.clone(),
                 session: Some(session),
                 error,
+                ambiguity,
                 reserved,
             });
         }
@@ -444,6 +697,228 @@ pub fn dispatch_wave(
         held: wave.held().to_vec(),
         revision,
     })
+}
+
+/// Record that a host call failed without proving the host did nothing.
+///
+/// The refusal is returned instead of swallowed: the caller has to report an
+/// attempt the journal does not mark, and core refuses a second ambiguous spawn
+/// for the same attempt.
+fn record_spawn_ambiguity(
+    runtime: &mut Runtime,
+    revision: Revision,
+    attempt: &AttemptId,
+) -> SpawnRecord {
+    let action = TrustedAction::SpawnAmbiguous(attempt.clone());
+    match runtime.attest(revision, Attestation::from_trusted_driver(action)) {
+        Ok(_) => SpawnRecord::Recorded,
+        Err(error) => SpawnRecord::Refused(Box::new(error)),
+    }
+}
+
+/// What the journal records about one attempt's spawn and terminal state.
+#[derive(Clone, Copy, Debug, Default)]
+struct AttemptFacts {
+    ambiguous: bool,
+    terminal: bool,
+    bound: bool,
+}
+
+/// One attempt reconciliation may act on.
+struct Candidate {
+    attempt: AttemptId,
+    ambiguous: bool,
+}
+
+/// The attempts this pass may act on, in `AttemptId` order.
+///
+/// A candidate is either fenced (`Run::unreconciled`) or an ambiguous spawn that
+/// is still unbound and has no terminal observation — the exact state that makes
+/// core's `can_dispatch` refuse the run. A bound attempt is no longer an
+/// unsettled spawn even though its ambiguity marker stays in the journal
+/// forever, so it is only a candidate while a fence covers it. Both sources are
+/// journal facts; the flags are read back from the recorded events because `Run`
+/// exposes no public accessor for them, and this pass classifies recorded facts
+/// instead of re-deriving the state machine.
+fn candidates(run: &Run) -> Vec<Candidate> {
+    let mut facts: BTreeMap<AttemptId, AttemptFacts> = BTreeMap::new();
+    for event in run.events() {
+        match &event.kind {
+            EventKind::Reserved(reservation) => {
+                facts.entry(reservation.attempt.clone()).or_default();
+            }
+            EventKind::Trusted(TrustedAction::SpawnAmbiguous(attempt)) => {
+                facts.entry(attempt.clone()).or_default().ambiguous = true;
+            }
+            EventKind::Trusted(TrustedAction::Bind { attempt, .. })
+            | EventKind::Trusted(TrustedAction::ReconcileActive { attempt, .. }) => {
+                facts.entry(attempt.clone()).or_default().bound = true;
+            }
+            EventKind::Trusted(TrustedAction::ReconcileStopped { attempt, .. }) => {
+                let fact = facts.entry(attempt.clone()).or_default();
+                fact.bound = true;
+                fact.terminal = true;
+            }
+            EventKind::Trusted(TrustedAction::Terminal { attempt, .. }) => {
+                facts.entry(attempt.clone()).or_default().terminal = true;
+            }
+            _ => {}
+        }
+    }
+
+    let mut found: BTreeMap<AttemptId, Candidate> = BTreeMap::new();
+    for attempt in run.unreconciled() {
+        let ambiguous = facts.get(attempt).is_some_and(|fact| fact.ambiguous);
+        found.insert(
+            attempt.clone(),
+            Candidate {
+                attempt: attempt.clone(),
+                ambiguous,
+            },
+        );
+    }
+    for (attempt, fact) in facts {
+        if fact.ambiguous && !fact.terminal && !fact.bound {
+            found.entry(attempt.clone()).or_insert(Candidate {
+                attempt,
+                ambiguous: true,
+            });
+        }
+    }
+    found.into_values().collect()
+}
+
+/// The worker exit the host's terminal outcome maps to.
+///
+/// An outcome this client does not model is reported as a stop, never as a
+/// completion: an unknown end is not evidence that the worker succeeded.
+fn exit_for(outcome: &ExecutionOutcome) -> WorkerExit {
+    match outcome {
+        ExecutionOutcome::Succeeded => WorkerExit::Completed,
+        ExecutionOutcome::Failed => WorkerExit::Failed,
+        ExecutionOutcome::Interrupted | ExecutionOutcome::Unknown(_) => WorkerExit::Stopped,
+    }
+}
+
+/// Settles, resumes or hands back every attempt the journal cannot account for.
+///
+/// See the module documentation. The pass is deterministic: candidates are read
+/// in `AttemptId` order, each one costs exactly one [`Host::state`] call, and the
+/// writes are constants of the observed state. It never retries, verifies,
+/// integrates, settles a failure or records a bare terminal: host completion is
+/// an observation, not evidence of a result.
+///
+/// # Errors
+///
+/// [`DispatchError::Snapshot`] when the journal cannot be read, and
+/// [`DispatchError::Reconcile`] when a reconciliation write is refused; the
+/// latter carries every attempt already reconciled and every need already
+/// established.
+pub fn reconcile<H: Host + ?Sized>(
+    runtime: &mut Runtime,
+    host: &H,
+) -> Result<ReconcileReport, DispatchError> {
+    let (candidates, mut revision, backend) = {
+        let snapshot = runtime
+            .snapshot()
+            .map_err(|error| DispatchError::Snapshot { error })?;
+        let run = snapshot.run();
+        (
+            candidates(run),
+            snapshot.revision(),
+            run.context().backend.clone(),
+        )
+    };
+
+    let mut report = ReconcileReport {
+        reconciled: Vec::new(),
+        needs_operator: Vec::new(),
+        revision,
+    };
+
+    for candidate in candidates {
+        let attempt = candidate.attempt;
+        let session = SessionId::for_attempt(&attempt);
+
+        let state = match host.state(&session) {
+            Ok(state) => state,
+            // Nothing is known, so nothing is written: the fence and the
+            // ambiguity marker stay exactly as they are.
+            Err(_) => {
+                report.needs_operator.push(OperatorNeed {
+                    attempt,
+                    reason: OperatorReason::HostUnavailable,
+                });
+                continue;
+            }
+        };
+
+        let worker = WorkerIdentity {
+            handle: state.id.clone(),
+            actor: backend.clone(),
+        };
+        let decision = match state.terminal_outcome() {
+            // The host is definitively done. Settle the observation; the task is
+            // still not verified, integrated or retried.
+            Some(outcome) => Some((
+                TrustedAction::ReconcileStopped {
+                    attempt: attempt.clone(),
+                    worker,
+                    outcome: exit_for(outcome),
+                },
+                ReconcileOutcome::Stopped,
+                None,
+            )),
+            // Known but not decidable: "never started" and "finished without a
+            // settlement" look the same here.
+            None if state.is_idle() => None,
+            // The work exists and is still running. Bind it and clear the fence;
+            // this resumes observation and starts nothing.
+            None => Some((
+                TrustedAction::ReconcileActive {
+                    attempt: attempt.clone(),
+                    worker,
+                },
+                ReconcileOutcome::Resumed,
+                (!candidate.ambiguous).then_some(OperatorReason::AmbiguityUnrecorded),
+            )),
+        };
+
+        let Some((action, outcome, need)) = decision else {
+            report.needs_operator.push(OperatorNeed {
+                attempt,
+                reason: OperatorReason::AmbiguousOutcome,
+            });
+            continue;
+        };
+
+        match runtime.attest(revision, Attestation::from_trusted_driver(action)) {
+            Ok(committed) => revision = committed.revision,
+            Err(error) => {
+                // The partial report is the committed prefix: what was written
+                // before this refusal, and every need established so far.
+                report.revision = revision;
+                return Err(DispatchError::Reconcile {
+                    attempt,
+                    error,
+                    committed: Box::new(report),
+                });
+            }
+        }
+        report.reconciled.push(ReconciledAttempt {
+            attempt: attempt.clone(),
+            outcome,
+        });
+        if let Some(reason) = need {
+            report.needs_operator.push(OperatorNeed { attempt, reason });
+        }
+    }
+
+    report.revision = runtime
+        .snapshot()
+        .map_err(|error| DispatchError::Snapshot { error })?
+        .revision();
+    Ok(report)
 }
 
 /// Plan tasks whose current run state satisfies `wanted`, in plan order.

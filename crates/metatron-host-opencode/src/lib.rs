@@ -77,8 +77,10 @@ mod testing;
 
 pub use client::OpenCodeHost;
 pub use conductor::{
-    CODE_HOST, CODE_RESERVE, CODE_SNAPSHOT, DEFAULT_MODEL_ID, DispatchError, Host,
-    MAX_PROMPT_BYTES, ReservedTask, TRUNCATED_MARKER, WaveReport, dispatch_wave,
+    CODE_HOST, CODE_RECONCILE, CODE_RESERVE, CODE_SNAPSHOT, DEFAULT_MODEL_ID, DispatchError, Host,
+    MAX_PROMPT_BYTES, OperatorNeed, OperatorReason, ReconcileOutcome, ReconcileReport,
+    ReconciledAttempt, ReservedTask, SpawnRecord, TRUNCATED_MARKER, WaveReport, dispatch_wave,
+    reconcile,
 };
 pub use error::HostError;
 pub use sse::{
