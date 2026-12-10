@@ -199,6 +199,9 @@ pub enum ArtifactDomain {
     Override,
     Policy,
     ApprovedModels,
+    /// A named Hermes bundle. The numbers are Pro data; the domain is here so
+    /// both editions hash a bundle with the one canonical implementation.
+    Profile,
 }
 
 impl ArtifactDomain {
@@ -214,6 +217,7 @@ impl ArtifactDomain {
             Self::Override => "override",
             Self::Policy => "policy",
             Self::ApprovedModels => "approved_models",
+            Self::Profile => "profile",
         }
     }
 }

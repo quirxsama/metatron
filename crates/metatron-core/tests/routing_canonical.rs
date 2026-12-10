@@ -221,6 +221,9 @@ fn domains_use_the_versioned_prefix() {
     assert_eq!(ArtifactDomain::Override.as_str(), "override");
     assert_eq!(ArtifactDomain::Policy.as_str(), "policy");
     assert_eq!(ArtifactDomain::ApprovedModels.as_str(), "approved_models");
+    // The numbers behind a profile are Pro data, but the domain that hashes them
+    // is shared so both editions produce the same digest for the same bundle.
+    assert_eq!(ArtifactDomain::Profile.as_str(), "profile");
 }
 
 #[test]
