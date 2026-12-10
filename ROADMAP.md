@@ -247,8 +247,39 @@ Release and core-extension ledger for this run:
 | C2 | MICHAEL `ses_da31bbe05ffevBiyZ15gNjkRgY` | Development | Read-only journal accessors plus checkout-free `ArchivedRun::replay_readonly`; debited |
 | C-V1 | RAPHAEL `ses_da313b4e5ffe8cpgLS0uay64V8` | Independent verification | PASS on both files; four Low notes, none blocking; debited |
 | C3 | MICHAEL `ses_da30d6a8bffeod2UJpuFrSAlPN` | Development | Journal version 2 with the frozen budget event family and the `reserve` gate; debited |
-| C-V2 | RAPHAEL `ses_da3072e01ffeZFbkHBzk1odUDW` | Independent verification (protected) | Running against `/tmp/opencode/metatron-c3.sha256` |
+| C-V2 | RAPHAEL `ses_da3072e01ffeZFbkHBzk1odUDW` | Independent verification (protected) | PASS on digest `81c93c21…`; one Medium liveness finding plus six Low notes; debited |
 | C-M1 | Conductor | Milestone | Local commit `10c430b` after the C-V1 pass; no push |
+| C-M2 | Conductor | Milestone | Local commit `f476275` for the reviewed budget journal; no push |
+| C3-R1 | MICHAEL `ses_da2fe3098ffeegvaLiCmzMKfoi` | Remediation | Settled-without-record attempts become unknowns instead of frozen estimates; doc truths; gate ordering; debited |
+| C3-V3 | RAPHAEL `ses_da2f9d190ffeGckfcSvTz2r4FX` | Independent verification (protected) | Running against `/tmp/opencode/metatron-c3r1.sha256` |
+| C-L5 | RAZIEL `ses_da2f961e1ffercajyDDbbuL4H6` | Development | Decided per-open-attempt budget credit with 96-byte fields and 6 records; read-only; debited |
+| C3-R2 | MICHAEL `ses_da2efe213ffeOomMTjrrvpGsyr` | Development | Capacity credit, bound tightening and additive writer floor; debited |
+| C3-V4 | RAPHAEL `ses_da2f9d190ffeGckfcSvTz2r4FX` | Independent verification (protected) | BLOCK: unreadable v2 journals after tightening, `ReconcileActive` eating the budget reserve; debited |
+| C3-R3 | MICHAEL `ses_da2d51687ffepomNDrh1CyuRZL` | Remediation | Version 3 fence for the tightened bounds, dedicated reconcile reserve, cap prose; debited |
+| C3-V5 | RAPHAEL `ses_da2f9d190ffeGckfcSvTz2r4FX` | Independent verification (protected) | BLOCK: unfenced bound attempts lose their record credit to the reconcile; flat reserve over-books; debited |
+| C3-R4 | MICHAEL `ses_da2c09fb3ffesMHwAFDqc6SJ9d` | Remediation | Per-attempt reconcile reservation covering every open attempt; debited |
+| C3-V6 | RAPHAEL `ses_da2f9d190ffeGckfcSvTz2r4FX` | Independent verification (protected) | PASS: both V5 orderings clear, residual has legal exits, nine-attempt boundary honest; debited |
+| C3-R5 | MICHAEL `ses_da29dd506ffeRlwN7gcCrJhu7r` | Remediation | Minimal-entry invariant, residual liveness tests, admission wording; debited |
+| C3-V7 | RAPHAEL `ses_da2f9d190ffeGckfcSvTz2r4FX` | Independent verification (protected delta) | PASS: delta is exactly the three items, tests assert measured values, 240 green; debited |
+
+Capacity decision disposition for risk 6 (reaching the unknown-attempt cap): treated as a
+terminal policy state, not a deadlock. `reserve` refuses, and the run exits through
+`control(Cancel)`, which is recovery-class and therefore keeps the full hard floor even
+when the additive floor is exhausted. No accounting escape hatch is added; the cap
+remains exclusive and a run over its declared ceiling is expected to end.
+
+Journal-derivation rule recorded after MVP-CORE V3: the conversion of a settled-without-record
+attempt is unjournaled, and an earlier uncommitted draft carried it inside `CHECKPOINT_VERSION = 2`
+only because no released binary had ever written version 2. The shipped fence is version `3`, which
+is the first release that carries any budget journal at all. Any future change to journal-derived
+state needs its own version bump or an explicit marker, and neither the conversion nor the tightened
+budget bounds may be backported into a binary claiming the earlier version.
+
+Capacity residual accepted at MVP-CORE V6: after a reconcile driven to a zero floor and all six
+record credits written, a second crash refuses a second `ReconcileActive` as `Store(TooLarge)`, but
+`Terminal`, `SettleFailure` and `control(Cancel)` all commit and recorded figures survive. So the
+run cannot continue past that point yet never loses a legal exit; the close-only limitation is
+documented rather than solved by raising `CHECKPOINT_BYTES`/`MAX_BYTES` to 4 MiB.
 
 Remaining ceilings for this run are recorded against the grants above; the
 conductor debits a class only when a dispatch reaches a worker effect.
@@ -267,7 +298,8 @@ Accepted consequences, with the reversal cost stated in the decision record:
 
 1. The narrowing gate lives in `metatron-core`, not in the private tree, so the
    shared conductor cannot bypass a Pro ceiling. Journal `CHECKPOINT_VERSION`
-   goes 1 → 2 with a distinct `checkpoint_version_unsupported` refusal; the new
+   goes 1 → 2 and a version 1 journal is refused with the existing
+   `unsupported lifecycle checkpoint version` text; the new
    `EventKind::Budget` family is a strict, closed event kind, never an ignorable
    extension envelope.
 2. `metatron-core` gains read-only journal accessors and `replay_readonly`, so

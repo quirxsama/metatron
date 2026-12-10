@@ -1,6 +1,14 @@
 //! Pure run transitions. Only the runtime may attest persistence, host state,
 //! worktree inspection and evidence. Never route public requests to
-//! [`Run::apply_trusted`] by deserializing their payloads as trusted actions.
+//! [`Run::apply_trusted`], [`Run::approve_budget`] or [`Run::record_budget`] by
+//! deserializing their payloads as trusted actions: the budget writers are
+//! trusted-control-only for the same reason the trusted actions are.
+//!
+//! Schema version 3 is the first release that carries the budget journal. The
+//! version check is exact: a version 1 or 2 journal is refused with
+//! `unsupported lifecycle checkpoint version` before a single event is
+//! replayed, so the stricter record and field bounds that shipped with the
+//! budget journal can never reject a stored version 1 or 2 event as malformed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -10,13 +18,21 @@ use serde::{Deserialize, Serialize};
 use crate::plan::{Mode, Plan, Role, Task, ValidatedPlan, scopes_overlap};
 use crate::worktree::evidence_path;
 
-const CHECKPOINT_VERSION: u32 = 2;
+const CHECKPOINT_VERSION: u32 = 3;
 const MAX_ATTEMPTS: u8 = 3;
 const MAX_VERIFICATIONS_PER_ATTEMPT: u8 = 2;
 const MAX_VERIFICATION_FIELD_BYTES: usize = 512;
-const MAX_BUDGET_APPROVALS: u8 = 16;
-const MAX_BUDGET_RECORDS_PER_ATTEMPT: u8 = 8;
-const MAX_BUDGET_FIELD_BYTES: usize = 512;
+/// Budget approvals one run may carry. The runtime reserves an approval credit
+/// for every open attempt while this bound is not reached.
+pub(crate) const MAX_BUDGET_APPROVALS: u8 = 16;
+/// Budget records one attempt may carry: six records, so five refinements after
+/// the first figure. The runtime reserves this many record credits per open
+/// attempt, so the bound is also a capacity bound.
+pub(crate) const MAX_BUDGET_RECORDS_PER_ATTEMPT: u8 = 6;
+/// Budget actor and evidence bound: non-blank and strictly fewer than 96 bytes,
+/// so a maximal accepted field stays inside the runtime's measured record and
+/// approval reserves.
+const MAX_BUDGET_FIELD_BYTES: usize = 96;
 const MAX_BUDGET_CURRENCY_BYTES: usize = 32;
 pub(crate) const MAX_SETTLEMENT_PATHS: usize = 32;
 pub(crate) const MAX_SETTLEMENT_PATH_BYTES: usize = 256;
@@ -35,7 +51,10 @@ const MAX_RELEASE_EVIDENCE_BYTES: usize = 512;
 /// list therefore encodes to at most twice its raw bytes plus a small
 /// per-path envelope, and the constant leaves headroom. Reserving the
 /// per-path maximum instead (49 KiB per open attempt) would fit only eight of
-/// the ten attempts an Orchestra run must be able to reserve.
+/// the ten attempts an Orchestra run declares. Ten attempts admit while no
+/// budget ceiling is frozen; once one is frozen, nine stay admissible with all
+/// nine reconciliation and record credits booked, and the tenth is refused
+/// `TooLarge` by the control reserve.
 pub(crate) const MAX_SETTLEMENT_PATH_LIST_BYTES: usize =
     MAX_SETTLEMENT_PATH_BYTES_TOTAL * 2 + MAX_SETTLEMENT_PATHS * 4 + 256;
 
@@ -325,9 +344,16 @@ pub struct Verification {
 /// and compares it. Figures are integer micro-units and token counts; no currency
 /// conversion, rounding or exchange-rate lookup happens here.
 ///
-/// Bounds: `currency` is non-blank and fewer than 32 bytes; `unknown_attempts` is
-/// the number of attempts whose recorded figures may remain partially unknown
-/// before [`Run::reserve`] is refused.
+/// Bounds: `currency` is non-blank and fewer than 32 bytes.
+///
+/// `unknown_attempts` caps how many attempts may stand with an unknown figure.
+/// The count covers open attempts whose latest record is partial as well as
+/// attempts closed without a record, and `N` admits a reservation only while
+/// fewer than `N` are counted. Filling a partial record with known figures
+/// lowers the count and admits reservations again, and a close without a
+/// record can push the count to or past `N`. A cap of `0` refuses every
+/// reservation once the ceiling is frozen, while an attempt already open can
+/// still close and count as unknown.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BudgetCeiling {
@@ -336,6 +362,9 @@ pub struct BudgetCeiling {
     pub cost_micros: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Exclusive cap on counted unknown attempts: `N` admits reservations
+    /// while fewer than `N` are counted, and `0` refuses every reservation
+    /// once the ceiling is frozen.
     pub unknown_attempts: u32,
 }
 
@@ -357,7 +386,7 @@ pub struct BudgetEstimate {
 /// task or run approval requirement.
 ///
 /// Bounds: `attempt` is non-blank; `actor` and `evidence` are non-blank and fewer
-/// than 512 bytes; the ceiling obeys [`BudgetCeiling`]'s bounds. At most 16
+/// than 96 bytes; the ceiling obeys [`BudgetCeiling`]'s bounds. At most 16
 /// approvals may be recorded in a run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -365,22 +394,27 @@ pub struct BudgetApproval {
     pub ceiling: BudgetCeiling,
     pub attempt: String,
     pub estimate: BudgetEstimate,
-    /// Non-blank, fewer than 512 bytes.
+    /// Non-blank, fewer than 96 bytes.
     pub actor: String,
-    /// Non-blank, fewer than 512 bytes.
+    /// Non-blank, fewer than 96 bytes.
     pub evidence: String,
 }
 
 /// A recorded, cumulative spend figure for one open attempt.
 ///
-/// Each field is the attempt's total, not a delta. `None` means the figure is
-/// unknown and is never counted as zero; an attempt with any unknown field is an
-/// unknown attempt. A later record may raise a known figure or fill an unknown
-/// one, but it may not lower a known figure or replace it with `None`.
+/// Each field is the attempt's total, not a delta. `None` contributes zero to
+/// that dimension while the attempt counts against the ceiling's
+/// `unknown_attempts` cap; a record with any unknown field is an unknown attempt.
+/// A later record may raise a known figure or fill an unknown one, but it may not
+/// lower a known figure or replace it with `None`.
+///
+/// A record replaces the attempt's estimate outright, so an all-unknown record
+/// commits zero for every unrecorded dimension and relies on the cap instead: one
+/// unknown slot can erase an arbitrarily large approved estimate from the totals.
 ///
 /// Bounds: `attempt` and `currency` are non-blank; `currency` is fewer than 32
 /// bytes and must equal the frozen ceiling; `actor` and `evidence` are non-blank
-/// and fewer than 512 bytes. At most eight records may be recorded per attempt.
+/// and fewer than 96 bytes. At most six records may be recorded per attempt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BudgetRecord {
@@ -389,9 +423,9 @@ pub struct BudgetRecord {
     pub cost_micros: Option<u64>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
-    /// Non-blank, fewer than 512 bytes.
+    /// Non-blank, fewer than 96 bytes.
     pub actor: String,
-    /// Non-blank, fewer than 512 bytes.
+    /// Non-blank, fewer than 96 bytes.
     pub evidence: String,
 }
 
@@ -408,10 +442,15 @@ pub struct BudgetTotals {
 /// The budget state a run can report.
 ///
 /// `ceiling` is `None` until the first approval freezes it. `recorded` sums each
-/// attempt's latest cumulative figure; `estimated` sums the estimates of approved
-/// attempts that have no record yet (still pending). They are never added
-/// together. `unknown_attempts` counts attempts whose latest record has at least
-/// one unknown figure.
+/// attempt's latest cumulative figure. `estimated` sums the approved estimates of
+/// attempts whose figures are not recorded yet. An attempt that closes without a
+/// record leaves `estimated`: it commits zero for its unrecorded dimensions and
+/// moves into `unknown_attempts`, where the ceiling's cap bounds it. An
+/// all-unknown record replaces the estimate the same way, so one unknown slot can
+/// erase an arbitrarily large estimate from the totals. `recorded` and
+/// `estimated` are never added together. `unknown_attempts` counts attempts whose
+/// latest record has at least one unknown figure, including attempts that closed
+/// without ever being recorded.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BudgetStatus {
@@ -579,7 +618,7 @@ impl LifecycleError {
     pub const BUDGET_CEILING_MISSING: Self = Self("budget_ceiling_missing");
     /// The record names a currency other than the frozen ceiling's.
     pub const BUDGET_CURRENCY_MISMATCH: Self = Self("budget_currency_mismatch");
-    /// The record is malformed or would exceed the eight-record bound.
+    /// The record is malformed or would exceed the six-record bound.
     pub const BUDGET_RECORD_INVALID: Self = Self("budget_record_invalid");
     /// The record would lower a known figure or replace it with `None`.
     pub const BUDGET_RECORD_CONTRADICTION: Self = Self("budget_record_contradiction");
@@ -610,6 +649,10 @@ struct OpenAttempt {
     persisted: bool,
     ambiguous: bool,
     timed_out: bool,
+    /// A committed `ReconcileActive` cleared this attempt's fence, so the
+    /// capacity credit for that write is spent. A new recovery fence or a
+    /// second ambiguous spawn needs a fresh credit and clears this again.
+    reconciled: bool,
     worker: Option<WorkerIdentity>,
     terminal: Option<TerminalObservation>,
     reported: Option<String>,
@@ -622,6 +665,7 @@ pub(crate) struct OpenAttemptView<'a> {
     pub terminal: bool,
     pub bound: bool,
     pub ambiguous: bool,
+    pub reconciled: bool,
     pub timed_out: bool,
     pub reported: bool,
     pub integrated: bool,
@@ -865,6 +909,7 @@ impl Run {
                 terminal: attempt.terminal.is_some(),
                 bound: attempt.worker.is_some(),
                 ambiguous: attempt.ambiguous,
+                reconciled: attempt.reconciled,
                 timed_out: attempt.timed_out,
                 reported: attempt.reported.is_some(),
                 integrated: attempt.integration.is_some(),
@@ -949,6 +994,27 @@ impl Run {
         self.holds.keys().map(String::as_str)
     }
 
+    /// Whether an approval has frozen the run ceiling. The runtime reserves no
+    /// budget capacity before that: nothing can be recorded without a ceiling.
+    pub(crate) fn budget_frozen(&self) -> bool {
+        self.budget_ceiling.is_some()
+    }
+
+    /// Records written for this attempt and whether it already carries an
+    /// approval. The runtime reserves one record credit for each remaining write
+    /// and one approval credit for an open attempt that has no approval yet.
+    pub(crate) fn budget_credits(&self, attempt: &AttemptId) -> (u8, bool) {
+        match self.budgets.get(attempt) {
+            Some(budget) => (budget.records, budget.estimate.is_some()),
+            None => (0, false),
+        }
+    }
+
+    /// Approvals recorded in the run, against [`MAX_BUDGET_APPROVALS`].
+    pub(crate) fn budget_approval_count(&self) -> u8 {
+        self.budget_approvals
+    }
+
     /// The Git object format bound at creation.
     pub fn object_format(&self) -> ObjectFormat {
         self.object_format
@@ -999,13 +1065,22 @@ impl Run {
 
     /// Reserve work from the next batch. The host must not spawn from this result;
     /// it first needs an acknowledgement of the durable checkpoint commit.
+    ///
+    /// Task, cancellation and readiness validation run first, so an exhausted
+    /// ceiling never masks their diagnostics; the budget gate still refuses
+    /// before any dispatch, slot or journal change.
     pub fn reserve(&mut self, task: &str) -> Result<Reservation> {
+        let attempts = self.progress(task)?.attempts;
+        require(
+            self.ready().contains(&task),
+            "task is not in the next ready batch",
+        )?;
         self.check_budget_exhaustion()?;
         let reservation = Reservation {
             attempt: AttemptId {
                 run_id: self.context.run_id.clone(),
                 task: task.into(),
-                number: self.progress(task)?.attempts + 1,
+                number: attempts + 1,
             },
             sequence: self.next_sequence(),
         };
@@ -1040,8 +1115,9 @@ impl Run {
         self.append(EventKind::BudgetApproved(approval))
     }
 
-    /// Record one attempt's cumulative spend. `None` figures stay unknown; they
-    /// are never counted as zero.
+    /// Record one attempt's cumulative spend. A `None` figure contributes zero to
+    /// that dimension while the attempt counts against the ceiling's
+    /// `unknown_attempts` cap.
     ///
     /// Refused without a frozen ceiling, for an attempt that is not open, for a
     /// currency that differs from the ceiling, for a malformed or over-limit
@@ -1052,7 +1128,8 @@ impl Run {
     }
 
     /// The frozen ceiling, separate recorded and estimated totals, and the count
-    /// of attempts whose latest record is partially unknown.
+    /// of attempts whose latest record is partially unknown, including attempts
+    /// that closed without a record.
     pub fn budget_status(&self) -> BudgetStatus {
         let mut status = BudgetStatus {
             ceiling: self.budget_ceiling.clone(),
@@ -1122,6 +1199,14 @@ impl Run {
                     .filter(|attempt| attempt.terminal.is_none())
                     .map(|attempt| attempt.reservation.attempt.clone())
                     .collect();
+                // A fence means every attempt it covers needs its
+                // reconciliation credit again, including one reconciled
+                // before an earlier crash.
+                for attempt in self.open.values_mut() {
+                    if attempt.terminal.is_none() {
+                        attempt.reconciled = false;
+                    }
+                }
             }
             EventKind::BudgetApproved(approval) => self.record_budget_approval(approval)?,
             EventKind::BudgetRecorded(record) => self.record_budget_record(record)?,
@@ -1155,6 +1240,7 @@ impl Run {
                 persisted: false,
                 ambiguous: false,
                 timed_out: false,
+                reconciled: false,
                 worker: None,
                 terminal: None,
                 reported: None,
@@ -1217,6 +1303,9 @@ impl Run {
                     "attempt has no unsettled spawn",
                 )?;
                 attempt.ambiguous = true;
+                // A second unsettled spawn needs a reconciliation credit of
+                // its own, even if an earlier fence was already cleared.
+                attempt.reconciled = false;
                 Ok(())
             }
             TrustedAction::Timeout(id) => {
@@ -1242,6 +1331,7 @@ impl Run {
                     None => self.bind(attempt, worker)?,
                 }
                 self.reconcile.remove(attempt);
+                self.attempt_mut(attempt)?.reconciled = true;
                 Ok(())
             }
             TrustedAction::ReconcileStopped {
@@ -1396,10 +1486,13 @@ impl Run {
 
     /// Refuse a new reservation when the frozen ceiling would be crossed by
     /// recorded totals plus the estimates still counted as pending, or when the
-    /// recorded unknown-attempt count has reached the ceiling's cap.
+    /// recorded unknown-attempt count has reached the ceiling's exclusive cap.
     ///
     /// Recorded figures replace their attempt's estimate; an attempt is pending
     /// only until its first record, so the two totals are never added together.
+    /// An attempt that closes without a record is converted to an all-unknown
+    /// record, so its estimate stops consuming the ceiling and it counts as
+    /// unknown instead.
     fn check_budget_exhaustion(&self) -> Result<()> {
         let Some(ceiling) = &self.budget_ceiling else {
             return Ok(());
@@ -1734,6 +1827,20 @@ impl Run {
 
     fn finish(&mut self, id: &AttemptId, state: TaskState) {
         self.open.remove(&id.task);
+        // A closed attempt can never be approved or recorded again, so an
+        // estimate it never converted into a record must not keep consuming the
+        // ceiling as a committed figure. Convert it to an all-unknown record: it
+        // commits zero for every dimension, counts against the unknown-attempt
+        // cap and stays in the journal's accounting instead of being dropped.
+        if let Some(budget) = self.budgets.get_mut(id)
+            && budget.recorded.is_none()
+        {
+            budget.recorded = Some(BudgetFigures {
+                cost_micros: None,
+                input_tokens: None,
+                output_tokens: None,
+            });
+        }
         self.progress_mut(&id.task).state = state;
     }
 
@@ -1780,9 +1887,10 @@ impl Run {
 /// This value therefore replays the journal into the same state machine and
 /// hands out shared borrows only. It is not `Clone`, it does not implement
 /// `Deref`/`DerefMut`, and no method returns a `&mut Run` or an owned `Run`, so
-/// [`Run::reserve`], [`Run::apply_trusted`], [`Run::report`] and the recovery
-/// fence stay unreachable. Inspecting an archive grants no authority to the
-/// run it describes.
+/// [`Run::reserve`], [`Run::apply_trusted`], [`Run::report`],
+/// [`Run::approve_budget`], [`Run::record_budget`] and the recovery fence stay
+/// unreachable. Inspecting an archive grants no authority to the run it
+/// describes.
 #[derive(Debug)]
 pub struct ArchivedRun {
     run: Run,
@@ -1863,7 +1971,7 @@ fn verification_field(value: &str) -> bool {
     value.len() <= MAX_VERIFICATION_FIELD_BYTES && nonblank(value)
 }
 
-/// Budget actor and evidence bounds: non-blank and strictly fewer than 512
+/// Budget actor and evidence bounds: non-blank and strictly fewer than 96
 /// bytes, so a maximal accepted value never reaches the cap.
 fn budget_field(value: &str) -> bool {
     nonblank(value) && value.len() < MAX_BUDGET_FIELD_BYTES
@@ -1942,6 +2050,23 @@ mod tests {
       ]
     }"#;
 
+    /// Same three independent tasks with a third parallel slot, so a candidate
+    /// stays ready while two attempts occupy the other slots.
+    const WIDE_PLAN: &str = r#"{
+      "mode": "Standard", "run_id": "run-1", "max_parallel": 3, "max_dispatches": 8,
+      "tasks": [
+        {"id": "A", "role": "FORGE", "archangel": "MICHAEL", "goal": "Implement A",
+         "depends_on": [], "reads": [], "writes": ["a"], "checks": ["test"],
+         "skills": [], "approvals": []},
+        {"id": "B", "role": "FORGE", "archangel": "MICHAEL", "goal": "Implement B",
+         "depends_on": [], "reads": [], "writes": ["b"], "checks": ["test"],
+         "skills": [], "approvals": []},
+        {"id": "C", "role": "FORGE", "archangel": "MICHAEL", "goal": "Implement C",
+         "depends_on": [], "reads": [], "writes": ["c"], "checks": ["test"],
+         "skills": [], "approvals": []}
+      ]
+    }"#;
+
     fn context(worktree: &str) -> RunContext {
         RunContext {
             run_id: "run-1".into(),
@@ -1953,6 +2078,15 @@ mod tests {
     fn fresh(worktree: &str) -> Run {
         Run::new(
             ValidatedPlan::parse(PLAN).unwrap(),
+            context(worktree),
+            ObjectFormat::Sha1,
+        )
+        .unwrap()
+    }
+
+    fn wide(worktree: &str) -> Run {
+        Run::new(
+            ValidatedPlan::parse(WIDE_PLAN).unwrap(),
             context(worktree),
             ObjectFormat::Sha1,
         )
@@ -2041,6 +2175,21 @@ mod tests {
                 evidence: "review-findings".into(),
             },
         }))
+        .unwrap();
+    }
+
+    /// Settle an unbound attempt as failed without retaining its scopes.
+    fn settle_failure(run: &mut Run, reservation: &Reservation) {
+        run.apply_trusted(TrustedAction::Terminal {
+            attempt: reservation.attempt.clone(),
+            observation: TerminalObservation::NoWorker,
+        })
+        .unwrap();
+        run.apply_trusted(TrustedAction::SettleFailure {
+            attempt: reservation.attempt.clone(),
+            worktree: FailedWorktree::BaselineRestored,
+            evidence: "clean-inspection".into(),
+        })
         .unwrap();
     }
 
@@ -2257,7 +2406,7 @@ mod tests {
     }
 
     #[test]
-    fn budget_journal_round_trips_at_version_two() {
+    fn budget_journal_round_trips_at_version_three() {
         let mut run = fresh("tree-A");
         let _ = reserve(&mut run, "A");
         let frozen = ceiling(10_000, 1_000, 1_000, 2);
@@ -2287,9 +2436,9 @@ mod tests {
         );
 
         let checkpoint = stored(&run);
-        assert_eq!(checkpoint.version(), 2);
+        assert_eq!(checkpoint.version(), 3);
         let wire = serde_json::to_value(&checkpoint).unwrap();
-        assert_eq!(wire["version"], json!(2));
+        assert_eq!(wire["version"], json!(3));
         let restored = Run::restore(checkpoint, context("tree-A"), ObjectFormat::Sha1).unwrap();
         assert_eq!(restored.budget_status(), status);
         assert_eq!(
@@ -2418,6 +2567,188 @@ mod tests {
     }
 
     #[test]
+    fn budget_settle_without_record_retries_the_estimate_as_unknown() {
+        let mut run = wide("tree-A");
+        let frozen = ceiling(1_000, 10_000, 10_000, 4);
+        let a = reserve(&mut run, "A");
+        run.approve_budget(approval("A", frozen.clone(), estimate(600, 0, 0)))
+            .unwrap();
+        let b = reserve(&mut run, "B");
+        run.approve_budget(approval("B", frozen, estimate(600, 0, 0)))
+            .unwrap();
+        assert_eq!(run.budget_status().estimated.cost_micros, 1_200);
+        assert_eq!(
+            run.reserve("C").unwrap_err(),
+            LifecycleError::BUDGET_EXHAUSTED
+        );
+
+        settle_failure(&mut run, &a);
+        settle_failure(&mut run, &b);
+
+        let status = run.budget_status();
+        assert_eq!(status.recorded, BudgetTotals::default());
+        assert_eq!(status.estimated, BudgetTotals::default());
+        assert_eq!(status.unknown_attempts, 2);
+
+        // A closed attempt stays unapprovable and unrecordable.
+        assert_eq!(
+            run.record_budget(record("B", Some(0), Some(0), Some(0)))
+                .unwrap_err(),
+            LifecycleError::BUDGET_ATTEMPT_UNKNOWN
+        );
+        assert_eq!(
+            run.approve_budget(approval(
+                "B",
+                run.budget_status().ceiling.unwrap(),
+                estimate(0, 0, 0),
+            ))
+            .unwrap_err(),
+            LifecycleError::BUDGET_ATTEMPT_UNKNOWN
+        );
+
+        // The freed ceiling admits C, and retrying A creates a fresh attempt
+        // instead of colliding with the closed one.
+        run.apply_trusted(TrustedAction::Retry("A".into())).unwrap();
+        let c = run.reserve("C").unwrap();
+        assert_eq!(c.attempt.task, "C");
+        let retried = run.reserve("A").unwrap();
+        assert_eq!(
+            retried.attempt,
+            AttemptId {
+                run_id: "run-1".into(),
+                task: "A".into(),
+                number: 2,
+            }
+        );
+
+        run.approve_budget(approval(
+            "A",
+            run.budget_status().ceiling.unwrap(),
+            estimate(600, 0, 0),
+        ))
+        .unwrap();
+        let status = run.budget_status();
+        assert_eq!(status.estimated.cost_micros, 600);
+        assert_eq!(status.unknown_attempts, 2);
+    }
+
+    #[test]
+    fn budget_settle_with_record_keeps_the_recorded_figures() {
+        let mut run = fresh("tree-A");
+        let frozen = ceiling(1_000, 1_000, 1_000, 2);
+        let a = reserve(&mut run, "A");
+        run.approve_budget(approval("A", frozen, estimate(600, 100, 50)))
+            .unwrap();
+        run.record_budget(record("A", Some(400), Some(80), Some(40)))
+            .unwrap();
+        settle_failure(&mut run, &a);
+
+        let status = run.budget_status();
+        assert_eq!(
+            status.recorded,
+            BudgetTotals {
+                cost_micros: 400,
+                input_tokens: 80,
+                output_tokens: 40,
+            }
+        );
+        assert_eq!(status.estimated, BudgetTotals::default());
+        assert_eq!(status.unknown_attempts, 0);
+
+        let c = run.reserve("C").unwrap();
+        assert_eq!(c.attempt.task, "C");
+    }
+
+    #[test]
+    fn budget_settle_without_record_exhausts_the_exclusive_unknown_cap() {
+        let mut run = fresh("tree-A");
+        let frozen = ceiling(1_000, 1_000, 1_000, 1);
+        let a = reserve(&mut run, "A");
+        run.approve_budget(approval("A", frozen.clone(), estimate(600, 10, 10)))
+            .unwrap();
+        let b = reserve(&mut run, "B");
+        run.approve_budget(approval("B", frozen, estimate(600, 10, 10)))
+            .unwrap();
+
+        // Both closes succeed; each pushes the unknown count by one and the
+        // journal keeps a contiguous, ordered record of them.
+        settle_failure(&mut run, &a);
+        settle_failure(&mut run, &b);
+        assert_eq!(run.events().len(), 10);
+        assert!(matches!(
+            run.events().last().unwrap().kind,
+            EventKind::Trusted(TrustedAction::SettleFailure { .. })
+        ));
+        let status = run.budget_status();
+        assert_eq!(status.recorded, BudgetTotals::default());
+        assert_eq!(status.estimated, BudgetTotals::default());
+        assert_eq!(status.unknown_attempts, 2);
+        assert_eq!(
+            run.reserve("C").unwrap_err(),
+            LifecycleError::BUDGET_EXHAUSTED
+        );
+    }
+
+    #[test]
+    fn budget_settled_without_record_keeps_totals_within_the_ceiling() {
+        let mut run = wide("tree-A");
+        let frozen = ceiling(1_000, 100, 100, 4);
+        let a = reserve(&mut run, "A");
+        run.approve_budget(approval("A", frozen.clone(), estimate(600, 60, 60)))
+            .unwrap();
+        let b = reserve(&mut run, "B");
+        run.approve_budget(approval("B", frozen, estimate(500, 50, 50)))
+            .unwrap();
+        assert_eq!(
+            run.reserve("C").unwrap_err(),
+            LifecycleError::BUDGET_EXHAUSTED
+        );
+
+        settle_failure(&mut run, &a);
+        settle_failure(&mut run, &b);
+        let status = run.budget_status();
+        let ceiling = status.ceiling.clone().unwrap();
+        assert!(status.recorded.cost_micros + status.estimated.cost_micros <= ceiling.cost_micros);
+        assert!(
+            status.recorded.input_tokens + status.estimated.input_tokens <= ceiling.input_tokens
+        );
+        assert!(
+            status.recorded.output_tokens + status.estimated.output_tokens <= ceiling.output_tokens
+        );
+        assert_eq!(status.unknown_attempts, 2);
+        let c = run.reserve("C").unwrap();
+        assert_eq!(c.attempt.task, "C");
+    }
+
+    #[test]
+    fn budget_exhaustion_does_not_mask_reserve_diagnostics() {
+        let mut run = fresh("tree-A");
+        let _ = reserve(&mut run, "A");
+        run.approve_budget(approval(
+            "A",
+            ceiling(100, 100, 100, 1),
+            estimate(101, 0, 0),
+        ))
+        .unwrap();
+
+        // An otherwise-ready task is still refused by the budget gate.
+        assert_eq!(
+            run.reserve("B").unwrap_err(),
+            LifecycleError::BUDGET_EXHAUSTED
+        );
+        // A nonexistent task and a cancelled run keep their own diagnostics.
+        assert_eq!(run.reserve("Z").unwrap_err().to_string(), "unknown task");
+        run.apply_trusted(TrustedAction::Cancel).unwrap();
+        assert_eq!(
+            run.reserve("B").unwrap_err().to_string(),
+            "task is not in the next ready batch"
+        );
+        // Neither refusal dispatched or consumed a slot.
+        assert_eq!(run.dispatches(), 1);
+        assert_eq!(run.occupied_slots(), 1);
+    }
+
+    #[test]
     fn budget_approvals_are_bounded() {
         let tasks: Vec<Value> = (0..17)
             .map(|index| {
@@ -2443,6 +2774,11 @@ mod tests {
             let task = format!("T{index}");
             let reservation = reserve(&mut run, &task);
             run.approve_budget(approval(&task, frozen.clone(), estimate(0, 0, 0)))
+                .unwrap();
+            // Record the spend so settling does not close the attempt unknown;
+            // this test bounds approvals, and an unknown attempt would consume
+            // the ceiling's cap instead.
+            run.record_budget(record(&task, Some(0), Some(0), Some(0)))
                 .unwrap();
             run.apply_trusted(TrustedAction::Terminal {
                 attempt: reservation.attempt.clone(),
@@ -2478,7 +2814,7 @@ mod tests {
         let frozen = ceiling(1_000_000, 1_000_000, 1_000_000, 4);
         run.approve_budget(approval("A", frozen.clone(), estimate(0, 0, 0)))
             .unwrap();
-        for value in 0..8u64 {
+        for value in 0..6u64 {
             run.record_budget(record("A", Some(value), Some(value), Some(value)))
                 .unwrap();
         }
@@ -2505,8 +2841,8 @@ mod tests {
         );
         run.record_budget(record("B", Some(100), Some(101), Some(100)))
             .unwrap();
-        // Attempt A's latest record contributes 7 and attempt B's contributes 101.
-        assert_eq!(run.budget_status().recorded.input_tokens, 108);
+        // Attempt A's latest record contributes 5 and attempt B's contributes 101.
+        assert_eq!(run.budget_status().recorded.input_tokens, 106);
     }
 
     #[test]
@@ -2530,7 +2866,7 @@ mod tests {
             invalid.clone()
         );
         let mut long_actor = valid.clone();
-        long_actor.actor = "x".repeat(512);
+        long_actor.actor = "x".repeat(96);
         assert_eq!(run.approve_budget(long_actor).unwrap_err(), invalid.clone());
         let mut blank_evidence = valid.clone();
         blank_evidence.evidence.clear();
@@ -2566,7 +2902,7 @@ mod tests {
         blank_actor.actor.clear();
         assert_eq!(run.record_budget(blank_actor).unwrap_err(), invalid.clone());
         let mut long_evidence = record("A", Some(1), Some(1), Some(1));
-        long_evidence.evidence = "x".repeat(512);
+        long_evidence.evidence = "x".repeat(96);
         assert_eq!(
             run.record_budget(long_evidence).unwrap_err(),
             invalid.clone()
@@ -2592,32 +2928,96 @@ mod tests {
             LifecycleError::BUDGET_CURRENCY_MISMATCH
         );
 
-        // The bound is strictly fewer than 512 bytes, so 511 is accepted.
+        // The bound is strictly fewer than 96 bytes, so 95 is accepted.
         let mut maximal = record("A", Some(1), Some(1), Some(1));
-        maximal.actor = "a".repeat(511);
-        maximal.evidence = "e".repeat(511);
+        maximal.actor = "a".repeat(95);
+        maximal.evidence = "e".repeat(95);
         run.record_budget(maximal).unwrap();
     }
 
     #[test]
-    fn budget_v1_journal_is_refused() {
+    fn budget_v1_and_v2_journals_are_refused() {
         let mut run = fresh("tree-A");
         let _ = reserve(&mut run, "A");
-        let mut version_one = tampered(&stored(&run));
-        version_one["version"] = json!(1);
-        let version_one: Checkpoint = serde_json::from_value(version_one).unwrap();
-        assert_eq!(version_one.version(), 1);
+        for version in [1, 2] {
+            let mut legacy = tampered(&stored(&run));
+            legacy["version"] = json!(version);
+            let legacy: Checkpoint = serde_json::from_value(legacy).unwrap();
+            assert_eq!(legacy.version(), version);
+            assert_eq!(
+                Run::restore(legacy.clone(), context("tree-A"), ObjectFormat::Sha1)
+                    .unwrap_err()
+                    .to_string(),
+                "unsupported lifecycle checkpoint version"
+            );
+            assert_eq!(
+                ArchivedRun::replay_readonly(legacy, None, ObjectFormat::Sha1)
+                    .unwrap_err()
+                    .to_string(),
+                "unsupported lifecycle checkpoint version"
+            );
+        }
+    }
+
+    #[test]
+    fn version_two_journal_with_tightened_payloads_is_refused_by_the_version_fence() {
+        let mut run = fresh("tree-A");
+        let _ = reserve(&mut run, "A");
+        run.approve_budget(approval(
+            "A",
+            ceiling(1_000, 1_000, 1_000, 2),
+            estimate(10, 1, 1),
+        ))
+        .unwrap();
+
+        // A version-2 journal can legally carry eight records for one attempt
+        // and 200-byte actor and evidence fields: both were accepted before the
+        // budget journal tightened them.
+        let field = "x".repeat(200);
+        let mut legacy = tampered(&stored(&run));
+        let events = legacy["events"].as_array_mut().unwrap();
+        for _ in 0..8 {
+            let sequence = events.len() as u64 + 1;
+            events.push(json!({
+                "sequence": sequence,
+                "kind": {"budget_recorded": {
+                    "attempt": "A",
+                    "currency": "USD",
+                    "cost_micros": 1,
+                    "input_tokens": 1,
+                    "output_tokens": 1,
+                    "actor": field.clone(),
+                    "evidence": field.clone()
+                }}
+            }));
+        }
+        legacy["version"] = json!(2);
+        let legacy: Checkpoint = serde_json::from_value(legacy).unwrap();
+
+        // The version fence refuses the journal outright; no stored event is
+        // judged against the tightened bounds.
+        let fence = "unsupported lifecycle checkpoint version";
         assert_eq!(
-            Run::restore(version_one.clone(), context("tree-A"), ObjectFormat::Sha1)
+            Run::restore(legacy.clone(), context("tree-A"), ObjectFormat::Sha1)
                 .unwrap_err()
                 .to_string(),
-            "unsupported lifecycle checkpoint version"
+            fence
         );
         assert_eq!(
-            ArchivedRun::replay_readonly(version_one, None, ObjectFormat::Sha1)
+            ArchivedRun::replay_readonly(legacy.clone(), None, ObjectFormat::Sha1)
                 .unwrap_err()
                 .to_string(),
-            "unsupported lifecycle checkpoint version"
+            fence
+        );
+
+        // Read under the current schema, the same payload is refused per event:
+        // it is the fence, not a payload check, that refuses the old journal.
+        let mut current = tampered(&legacy);
+        current["version"] = json!(CHECKPOINT_VERSION);
+        let current: Checkpoint = serde_json::from_value(current).unwrap();
+        assert_eq!(
+            Run::restore(current, context("tree-A"), ObjectFormat::Sha1).unwrap_err(),
+            LifecycleError::BUDGET_RECORD_INVALID
         );
     }
 

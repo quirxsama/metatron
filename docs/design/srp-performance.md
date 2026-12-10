@@ -1054,32 +1054,32 @@ a regression threshold. No timing result may excuse a skipped gate.
 
 ### 7.1 Version and fields
 
-- `CHECKPOINT_VERSION` becomes `2`. `Run::replay` accepts `1` and `2`; every write is `2`.
+- `CHECKPOINT_VERSION` is `3` in the 4.0 landscape. Replay accepts exactly `3`; versions `1`
+  and `2`, and any future version, are refused with `unsupported lifecycle checkpoint version`.
+  There is no migration and no downgrade: the 4.0 alpha has no production checkpoints, and this
+  paragraph describes the SRP extension plan below, not shipped behaviour. The shipped budget
+  journal is what made `3` the first released version, and the tightened budget bounds are
+  enforced under it; the SRP extension below would need a further version, never a v3 that
+  silently means two things.
 - No top-level `Checkpoint` field is added. All additions are optional fields inside existing
   event/observation records plus new event variants:
   - `EventKind::SrpRequested`;
   - `TrustedAction::{SrpDecide, SrpRelease, Admit}`;
   - `Reservation::{specialist, admitted_at_ms}`;
   - `CheckObservation::{profile, reused_from}`.
-- All new fields are `#[serde(default, skip_serializing_if = "Option::is_none")]`, so v1
-  records decode with `None`.
+- All new fields are `#[serde(default, skip_serializing_if = "Option::is_none")]`, so records
+  without them decode with `None`.
 - New enum variants mean an old binary cannot read a v2 checkpoint that uses them. The
   version gate makes the failure explicit ("unsupported lifecycle checkpoint version") rather
   than an enum decode error.
 
 ### 7.2 v1 compatibility scan
 
-A v1 checkpoint is accepted only if it contains no extension data. Before replay:
-
-```text
-if checkpoint.version == 1:
-    reject if any event is SrpRequested, SrpDecide, SrpRelease or Admit
-    reject if any Reservation has specialist or admitted_at_ms
-    reject if any Verification/Recheck check has profile or reused_from
-```
-
-A version field is not a downgrade permission. A tampered v1 checkpoint with v2 data fails.
-A genuine v1 checkpoint upgrades in memory and is written as v2 on the next commit.
+Not applicable as written. The shipped gate refuses every v1 journal, so no compatibility scan
+is performed and no v1 checkpoint is upgraded. The scan sketched here belongs to a future
+release that decides to accept v1 again; until then, refusing is the compatibility story:
+a pre-upgrade copy is the only route back, and a tampered journal fails at replay rather than
+being repaired.
 
 ### 7.3 Migration behavior
 
