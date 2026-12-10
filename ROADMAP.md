@@ -380,7 +380,13 @@ journal-only session mode, so Pro cannot pin it yet.
 | P2 | MICHAEL `ses_da284353bffeL3VmxH5FtM2q0f` | Development | Memory projection library over `ArchivedRun`; debited |
 | P2-V1 | RAPHAEL `ses_da272c494ffei6VMG2NpVn5Yn5` | Independent verification | Running |
 | C4 | MICHAEL `ses_da2744be4ffekM507lFBSqQY2H` | Development | Journal-only session mode so adapters never fence a live run; debited |
-| C4-V1 | RAPHAEL `ses_da2f9d190ffeGckfcSvTz2r4FX` | Independent verification | Running |
+| C4-V1 | RAPHAEL `ses_da2f9d190ffeGckfcSvTz2r4FX` | Independent verification | BLOCK on Q5: `RuntimeError` is a closed public enum, so the new variant breaks downstream matches; implementation itself passed; debited |
+| C4-R1 | MICHAEL `ses_da26b55b1ffeqlMtxnOwkHli7j` | Remediation | `RuntimeError` became `#[non_exhaustive]`; journal-only snapshot warning added; debited |
+| RC-4.1 | Conductor | Milestone | 4.1.0 delta: version, lock, CHANGELOG entry; frozen for review; debited |
+| RC-4.1-V1 | RAPHAEL `ses_da2f9d190ffeGckfcSvTz2r4FX` | Independent verification | Running |
+| P2-V1 | RAPHAEL `ses_da272c494ffei6VMG2NpVn5Yn5` | Independent verification | HOLD: project-wide `forget` behind a per-note contract, stale equal-length journals, stale `brief` recency, ten surviving mutations in the test suite; debited |
+| P2-R1 | MICHAEL `ses_da284353bffeL3VmxH5FtM2q0f` | Remediation | Scoped `forget_note`, content-checked import, import-order recency with schema 2, identity hardening, read-only fallback, mutation-killing tests; protected slot earmarked; running |
+| P1-R2 | MICHAEL `ses_da2741d1effefKDeY6lGq8LUd1` | Remediation | Budget library switched to the journal-only session so a budget write never fences a live run; running |
 
 Decisions recorded in this run:
 
