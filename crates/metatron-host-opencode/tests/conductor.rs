@@ -756,6 +756,24 @@ fn an_oversized_second_prompt_refuses_the_entire_wave() {
     assert!(host.created().is_empty());
     assert!(host.prompts().is_empty());
     assert_eq!(summarize(&runtime), before);
+
+    let replacement = metatron_host_opencode::dispatch_selected_wave(
+        &mut runtime,
+        &plan,
+        &profile(&source, None),
+        &host,
+        0,
+        metatron_host_opencode::WaveSelection {
+            routes: None,
+            exclude_task: error.task(),
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(replacement.reserved.len(), 1);
+    assert_eq!(replacement.reserved[0].task, "a");
+    assert_eq!(host.created().len(), 1);
+    assert_eq!(host.prompts().len(), 1);
 }
 
 #[test]
@@ -1580,5 +1598,23 @@ fn a_plain_wave_fails_closed_once_routing_is_active() {
         host.created().is_empty(),
         "nothing reaches the host without a route"
     );
+    assert_eq!(summarize(&runtime), before);
+
+    let replacement = metatron_host_opencode::dispatch_selected_wave(
+        &mut runtime,
+        &plan,
+        &profile,
+        &host,
+        0,
+        metatron_host_opencode::WaveSelection {
+            routes: None,
+            exclude_task: Some("a"),
+        },
+        None,
+    )
+    .expect_err("a replacement wave is still subject to the active policy");
+    assert_eq!(replacement.code(), "routing.dispatch.reserve");
+    assert_eq!(replacement.task(), Some("b"));
+    assert!(host.created().is_empty());
     assert_eq!(summarize(&runtime), before);
 }

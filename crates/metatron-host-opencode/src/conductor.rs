@@ -199,7 +199,11 @@
 //! reads. The prompt is bounded by [`MAX_PROMPT_BYTES`], and the wave size is
 //! bounded by the plan's `max_parallel`.
 
-use std::{collections::BTreeMap, fmt, time::Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    time::Instant,
+};
 
 use metatron_core::{
     lifecycle::{
@@ -753,17 +757,15 @@ pub fn dispatch_wave(
     reserve: usize,
     telemetry: Option<&mut TelemetryWriter>,
 ) -> Result<WaveReport, DispatchError> {
-    let mut telemetry = telemetry;
-    let result = dispatch_wave_inner(
+    dispatch_selected_wave(
         runtime,
         plan,
         profile,
         host,
         reserve,
-        None,
-        telemetry.as_deref_mut(),
-    );
-    finish_wave(runtime, telemetry, result)
+        WaveSelection::default(),
+        telemetry,
+    )
 }
 
 /// Reserves and starts at most one admitted wave, each task on its frozen route.
@@ -798,6 +800,40 @@ pub fn dispatch_routed_wave(
     routes: &RouteTable,
     telemetry: Option<&mut TelemetryWriter>,
 ) -> Result<WaveReport, DispatchError> {
+    dispatch_selected_wave(
+        runtime,
+        plan,
+        profile,
+        host,
+        reserve,
+        WaveSelection {
+            routes: Some(routes),
+            exclude_task: None,
+        },
+        telemetry,
+    )
+}
+
+/// Constraints on a fresh wave; these do not alter the run or grant dispatch authority.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WaveSelection<'a> {
+    pub routes: Option<&'a RouteTable>,
+    /// After a task-local refusal, this task and all its dependents are ineligible
+    /// for the replacement wave. Only the run's current ready batch is considered.
+    pub exclude_task: Option<&'a str>,
+}
+
+/// Re-run admission and prompt preflight from a fresh snapshot with the supplied
+/// selection. An exclusion does not retry, skip, or otherwise change task state.
+pub fn dispatch_selected_wave(
+    runtime: &mut Runtime,
+    plan: &ValidatedPlan,
+    profile: &ResolvedProfile,
+    host: &dyn Host,
+    reserve: usize,
+    selection: WaveSelection<'_>,
+    telemetry: Option<&mut TelemetryWriter>,
+) -> Result<WaveReport, DispatchError> {
     let mut telemetry = telemetry;
     let result = dispatch_wave_inner(
         runtime,
@@ -805,7 +841,7 @@ pub fn dispatch_routed_wave(
         profile,
         host,
         reserve,
-        Some(routes),
+        selection,
         telemetry.as_deref_mut(),
     );
     finish_wave(runtime, telemetry, result)
@@ -859,9 +895,10 @@ fn dispatch_wave_inner(
     profile: &ResolvedProfile,
     host: &dyn Host,
     reserve: usize,
-    routes: Option<&RouteTable>,
+    selection: WaveSelection<'_>,
     telemetry: Option<&mut TelemetryWriter>,
 ) -> Result<WaveReport, DispatchError> {
+    let routes = selection.routes;
     // Everything the admission decision needs, read from one snapshot and
     // released before the first write.
     let (wave, revision, worktree, backend, run_id) = {
@@ -869,7 +906,26 @@ fn dispatch_wave_inner(
             .snapshot()
             .map_err(|error| DispatchError::Snapshot { error })?;
         let run = snapshot.run();
-        let ready = run.ready();
+        let mut ready = run.ready();
+        if let Some(task) = selection.exclude_task {
+            let mut excluded = BTreeSet::from([task]);
+            loop {
+                let count = excluded.len();
+                for task in &plan.plan().tasks {
+                    if task
+                        .depends_on
+                        .iter()
+                        .any(|id| excluded.contains(id.as_str()))
+                    {
+                        excluded.insert(task.id.as_str());
+                    }
+                }
+                if count == excluded.len() {
+                    break;
+                }
+            }
+            ready.retain(|id| !excluded.contains(id));
+        }
         let active = tasks_where(plan, run, |state| {
             matches!(
                 state,

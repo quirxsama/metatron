@@ -44,6 +44,12 @@ a roadmap or acceptance criterion.
 
 ## PROMPT-0: make the delivered contract complete
 
+The native conductor precompiles every admitted prompt before reserving. A caller can
+request a fresh wave via `dispatch_selected_wave`, excluding the refused task and its
+dependents from the current ready batch before normal swarm admission. This subset
+does not extend the ledger's ready batch. The permission and capability requirements
+below remain open.
+
 Use Metatron's existing [six role profiles](../../metatron/agents/) and
 [worker protocol](../../metatron/references/agent-dispatch.md) as the canonical
 starting point. Prefer transmitting the complete selected role content over referring
@@ -118,6 +124,13 @@ subject to the existing smoke approval. Report real host evidence separately fro
 fake transport and offline contract fixtures.
 
 ## PROMPT-1: pure host-neutral compiler
+
+Core `prompt::compile` supplies the native required rendering. `compile_with_context`
+also accepts typed optional sections in compiler priority order and an explicit byte
+limit no greater than the transport cap. The native conductor reports the version,
+size and fingerprint of the submitted text. Optional section delivery by callers,
+portable integration and effective authority parity are separate from these offline
+composition checks.
 
 Extract the smallest shared compiler from PROMPT-0. Put pure composition and its
 fixtures in `metatron-core` (a new `prompt` module, no host or Routing dependencies);
