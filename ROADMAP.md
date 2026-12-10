@@ -362,3 +362,39 @@ subsection-less `branch.remote`/`branch.merge` accepted but undocumented, a
 `--output ./dist` false dirty refusal on a second run, and `.gitignore` missing
 from the README package tree. It also confirmed the tag must be taken from the
 commit that contains all candidate files, never from `ebf3941`.
+
+## Release run: Community 4.1 and Pro MVP build
+
+Community 4.0.0 is published: commit `e1243b2`, annotated tag `v4.0.0`,
+`main` pushed, archive `metatron-4.0.0.tar.gz` (311 774 bytes) with
+`SHA256SUMS` attached to the GitHub release. The released tree contains no
+journal-only session mode, so Pro cannot pin it yet.
+
+| Attempt | Task | Class | Disposition |
+|---|---|---|---|
+| REL-1 | Conductor | Milestone | 4.0.0 delta committed, tagged, pushed and released with verified artifacts; debited |
+| P-D2 | Conductor | Milestone | Private `metatron-pro` repository created and scaffolded at `0627d09`; debited |
+| P1 | MICHAEL `ses_da28464e2ffeQLcb7ZmfqlOm21` | Development | Budget library with `status`/`approve`/`record` and CAS variants; debited |
+| P1-V1 | RAPHAEL `ses_da27c693bffezqgU4W5fq97Ud3` | Independent verification | HOLD: live-session fence side effect from adapter writes plus six Low findings; debited |
+| P1-R1 | MICHAEL `ses_da2741d1effefKDeY6lGq8LUd1` | Remediation | Error identity, unreachable code, doc truth and regression holes; protected slot earmarked; running |
+| P2 | MICHAEL `ses_da284353bffeL3VmxH5FtM2q0f` | Development | Memory projection library over `ArchivedRun`; debited |
+| P2-V1 | RAPHAEL `ses_da272c494ffei6VMG2NpVn5Yn5` | Independent verification | Running |
+| C4 | MICHAEL `ses_da2744be4ffekM507lFBSqQY2H` | Development | Journal-only session mode so adapters never fence a live run; debited |
+| C4-V1 | RAPHAEL `ses_da2f9d190ffeGckfcSvTz2r4FX` | Independent verification | Running |
+
+Decisions recorded in this run:
+
+- The Pro budget CLI must never mutate a live run's dispatch state. P1's
+  review found that the ordinary `Runtime::open` path appends
+  `RecoveryStarted` on its first write and empties `ready()`; the fix is the
+  journal-only session in C4 rather than documentation of a side effect.
+- Because that API does not exist in tag `v4.0.0`, Community ships 4.1.0
+  before Pro pins a release. `RuntimeError` is public and not
+  `#[non_exhaustive]`, so the new `JournalOnly` variant is match-visible to
+  downstream code; the release notes must say so, and the review decides
+  whether the enum should become non-exhaustive in the same release.
+- Pro's `Cargo.toml` resolves Community by path while both trees are local,
+  because the Community build host stores Git SHA-256 objects and cargo
+  cannot fetch that repository form. The packaging gate must re-pin to the
+  public tag and prove a clean-room build before any Pro artifact ships; no
+  Pro artifact may be produced from a path dependency.
