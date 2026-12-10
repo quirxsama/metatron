@@ -102,12 +102,61 @@ chain index; a slot the artifact does not freeze is refused
 journal's active digest and verifies exactly that artifact; a missing file is
 reported as `artifact_missing`, not replaced with another archived policy.
 
+## Routed dispatch
+
+`metatron_host_opencode` now has a routed wave alongside the plain one:
+
+```
+dispatch_wave(...)          // unchanged: one reserve per admitted task
+dispatch_routed_wave(..., routes: &RouteTable, ...)
+```
+
+`RouteTable` is a caller projection of the compiled artifact, keyed by task. It
+is not authority: `Run::reserve_routed` re-validates the binding against the
+active policy digest, so a stale or invented table is refused by core, not by
+the conductor. The routed wave checks the table for every admitted task after
+admission and before its first write; a task without a route fails the wave with
+`DispatchError::Route` and commits nothing, instead of reserving part of it.
+
+For each admitted task the routed wave reserves with `reserve_routed`, builds
+the create spec from the frozen `RouteBinding` (`provider`/`model`) rather than
+from the run backend, and never calls `Host::set_model`: the model travels on
+the create request, so there is no second write that could disagree with it.
+
+The plain wave keeps working on an unrouted run and now fails closed with
+`routing_required` on an activated one. `dispatch_wave` and
+`dispatch_routed_wave` share one loop; the routed entry point only supplies the
+table.
+
+### Evidence, not proof
+
+After a routed create the conductor compares the host's answer with the request:
+
+| Host answer | Report | Effect |
+| --- | --- | --- |
+| same provider and model | `RouteEvidence::Resolved` | the wave continues and the observation carries that model |
+| different provider or model | none — the wave stops | `SpawnAmbiguous` is journaled, the attempt is left for reconciliation, the task is never prompted |
+| no model identity | `RouteEvidence::Unreported` | the wave continues; the route is recorded without an echo |
+
+`Resolved` means the host accepted and echoed the requested model on the session
+it created. It is **not** proof of the upstream model that served the turn:
+`docs/probes/opencode-sdk-1.19.3.md` records that the SDK exposes no field
+distinguishing the requested from the actually served model, and §13 item 4 of
+`routing-mir.md` keeps that unknown open. A mismatch is a contradiction the host
+stated itself, so it is refused before the prompt; an absent identity is not a
+contradiction, so it is reported as unknown rather than converted into a
+permissive default.
+
+Telemetry gains no new event kind. Routed observations reuse the existing
+spawn/prompt kinds and fill their `model`/`provider` fields: the requested route
+on `SpawnRequested`, the resolved model (when reported) on `SpawnConfirmed`,
+`PromptRequested` and `PromptAccepted`. The sidecar stays observation-only.
+
 ## Deliberately not in this slice
 
-- No routed host dispatch: the conductor's plain wave now fails closed with
-  `routing_required`, and no code sends `reserve_routed` to a host.
 - No live routing claim. The requested-and-served model identity proof required
-  by `routing-mir.md` §15 is still missing from the host adapter.
+  by `routing-mir.md` §15 is still missing from the host adapter; the routed wave
+  reports `Resolved` or `Unreported`, never "served".
 - No automatic fallback or escalation advance, no route-failure accounting, no
   halt on missing evidence, and no artifact re-verification on resume. Those need
   journaled outcomes this slice does not add.

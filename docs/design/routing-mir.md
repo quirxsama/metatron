@@ -1646,6 +1646,11 @@ apply them to 4.1.0. Plan schema v2 is separate and stays unchanged.
    freezes the ceiling; the tightening language in §4.6 does not authorize a
    second mechanism. Live routing stays gated on proof of explicit requested
    and observed served model identity (§13), with unknowns reported as such.
+   Current state: `dispatch_routed_wave` sends the frozen route on the create
+   request and records the host's answer as `Resolved` or `Unreported`. The probe
+   in `docs/probes/opencode-sdk-1.19.3.md` found no field that distinguishes the
+   requested model from the served one, so §13 item 4 stays open and no routed
+   run may be described as having served its route.
 
 ### P5: Hermes and Michael Swarm
 

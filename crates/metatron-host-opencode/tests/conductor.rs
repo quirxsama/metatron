@@ -18,7 +18,8 @@ use std::{
 
 use metatron_core::{
     lifecycle::{
-        AttemptId, EventKind, ObjectFormat, Run, RunContext, TaskState, TrustedAction, WorkerExit,
+        AttemptId, EventKind, ObjectFormat, RouteBinding, RouteIntent, RoutingActivation,
+        RoutingEvent, Run, RunContext, TaskState, TrustedAction, WorkerExit,
     },
     plan::{Mode, ValidatedPlan},
     routing::{
@@ -32,8 +33,8 @@ use metatron_core::{
 use metatron_host_opencode::{
     Admission, DispatchError, ExecutionOutcome, Host, HostError, MAX_PROMPT_BYTES, ModelRef,
     OperatorNeed, OperatorReason, Prompt, ReconcileOutcome, ReconcileReport, ReconciledAttempt,
-    ReportedCost, ReservedTask, SessionClock, SessionId, SessionSpec, SessionState, SpawnRecord,
-    WaveReport, dispatch_wave, reconcile,
+    ReportedCost, ReservedTask, RouteEvidence, RouteTable, SessionClock, SessionId, SessionSpec,
+    SessionState, SpawnRecord, WaveReport, dispatch_routed_wave, dispatch_wave, reconcile,
     telemetry::{Event as TelemetryEvent, TelemetryReader, TelemetryWriter, TokenSource},
 };
 use serde_json::json;
@@ -199,6 +200,49 @@ fn run_fixture(source: &str) -> (StateDir, Runtime, ValidatedPlan) {
     (dir, runtime, parse_plan(source))
 }
 
+/// A primary route for `model`, with the provider the fixtures use.
+fn route(model: &str) -> RouteBinding {
+    RouteBinding {
+        intent: RouteIntent::Primary,
+        chain_index: 0,
+        provider: BACKEND.into(),
+        model: model.into(),
+    }
+}
+
+/// The same fixture with a routing policy already activated.
+///
+/// Activation is the only way into checkpoint version 4, so a routed wave needs
+/// this preamble before it can reserve at all.
+fn activated_run(source: &str) -> (StateDir, Runtime, ValidatedPlan) {
+    let (dir, mut runtime, plan) = run_fixture(source);
+    let digest = metatron_core::routing::compile::plan_digest(&plan).expect("plan digest");
+    let revision = runtime.snapshot().expect("snapshot").revision();
+    runtime
+        .activate_routing(
+            revision,
+            RoutingActivation {
+                policy_digest: "a".repeat(64),
+                plan_digest: digest,
+                actor: "operator".into(),
+                evidence: "policy-file".into(),
+            },
+        )
+        .expect("activation commits");
+    (dir, runtime, plan)
+}
+
+/// The routing records the journal holds, in order.
+fn routing_events(run: &Run) -> Vec<&RoutingEvent> {
+    run.events()
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Routing(event) => Some(event),
+            _ => None,
+        })
+        .collect()
+}
+
 /// A run whose checkpoint is filled with one attested run-level approval.
 ///
 /// The approval actor carries the filler bytes, so the fill granularity is one
@@ -239,6 +283,10 @@ struct FakeInner {
     fail_create_at: Option<usize>,
     fail_prompt_at: Option<usize>,
     fail_state_at: Option<usize>,
+    /// Answer create with no model identity at all.
+    omit_model: bool,
+    /// Answer create with this model instead of the requested one.
+    create_model: Option<ModelRef>,
 }
 
 /// What the fake host's own view of one session says.
@@ -336,6 +384,16 @@ impl FakeHost {
         self.inner.borrow().created.clone()
     }
 
+    /// Answer every create with no model identity.
+    fn omit_model(&mut self) {
+        self.inner.get_mut().omit_model = true;
+    }
+
+    /// Answer every create with `model` instead of the requested one.
+    fn create_model(&mut self, model: ModelRef) {
+        self.inner.get_mut().create_model = Some(model);
+    }
+
     fn models(&self) -> Vec<(SessionId, ModelRef)> {
         self.inner.borrow().models.clone()
     }
@@ -349,10 +407,10 @@ impl FakeHost {
     }
 }
 
-fn session_state(spec: &SessionSpec) -> SessionState {
+fn state_for(spec: &SessionSpec, model: Option<ModelRef>) -> SessionState {
     SessionState {
         id: spec.id.as_str().to_owned(),
-        model: Some(spec.model.clone()),
+        model,
         cost: metatron_host_opencode::ReportedCost::Unavailable,
         tokens: None,
         outcome: None,
@@ -370,7 +428,12 @@ impl Host for FakeHost {
             return Err(HostError::Status { status: 500 });
         }
         inner.created.push(spec.clone());
-        Ok(session_state(spec))
+        let model = match &inner.create_model {
+            Some(model) => Some(model.clone()),
+            None if inner.omit_model => None,
+            None => Some(spec.model.clone()),
+        };
+        Ok(state_for(spec, model))
     }
 
     fn set_model(&self, session: &SessionId, model: &ModelRef) -> Result<(), HostError> {
@@ -456,6 +519,10 @@ fn a_two_task_wave_reserves_both_and_creates_two_sessions() {
         assert_eq!(prompts[index].0, expected);
         assert_eq!(reserved.prompt_bytes, prompts[index].1.len());
         assert!(reserved.prompt_bytes <= MAX_PROMPT_BYTES);
+        assert!(
+            reserved.route.is_none(),
+            "an unrouted wave carries no route"
+        );
     }
 
     let text = &prompts[0].1;
@@ -1297,4 +1364,188 @@ fn reconcile_writes_the_observed_session_state() {
         telemetry.observations[0].attempt_id.as_ref(),
         Some(&attempt)
     );
+}
+
+// ---------------------------------------------------------------------------
+// Routed waves
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_routed_wave_reserves_the_frozen_route_and_records_resolved_evidence() {
+    let source = plan_source(&[]);
+    let (_dir, mut runtime, plan) = activated_run(&source);
+    let profile = profile(&source, None);
+    let host = FakeHost::default();
+    let routes = RouteTable::new()
+        .with("a", route("host-a"))
+        .with("b", route("host-b"));
+
+    let report = dispatch_routed_wave(&mut runtime, &plan, &profile, &host, 0, &routes, None)
+        .expect("the routed wave dispatches");
+
+    assert_eq!(report.reserved.len(), 2);
+    let created = host.created();
+    assert_eq!(created.len(), 2);
+    assert!(
+        host.models().is_empty(),
+        "the route travels on the create, not on a model switch"
+    );
+
+    for (index, reserved) in report.reserved.iter().enumerate() {
+        let task = reserved.task.as_str();
+        let expected = route(if task == "a" { "host-a" } else { "host-b" });
+        let dispatch = reserved
+            .route
+            .as_ref()
+            .expect("a routed wave reports the route it used");
+        assert_eq!(dispatch.binding, expected);
+        assert_eq!(
+            dispatch.evidence,
+            RouteEvidence::Resolved(ModelRef::new(BACKEND, expected.model.as_str()))
+        );
+        assert_eq!(dispatch.evidence.as_str(), "resolved");
+        assert_eq!(
+            created[index].model,
+            ModelRef::new(BACKEND, expected.model.as_str())
+        );
+    }
+
+    let snapshot = runtime.snapshot().expect("snapshot");
+    assert_eq!(snapshot.run().occupied_slots(), 2);
+    assert_eq!(snapshot.run().dispatches(), 2);
+    assert_eq!(
+        snapshot.run().routing_policy_digest(),
+        Some("a".repeat(64).as_str())
+    );
+    assert_eq!(snapshot.run().checkpoint().version(), 4);
+
+    let routing = routing_events(snapshot.run());
+    assert_eq!(routing.len(), 3, "one activation and one route per task");
+    assert!(matches!(routing[0], RoutingEvent::Activated(_)));
+    for event in &routing[1..] {
+        let RoutingEvent::Reserved(routed) = event else {
+            panic!("only reservations follow the activation");
+        };
+        assert_eq!(routed.intent, RouteIntent::Primary);
+        assert_eq!(routed.chain_index, 0);
+        assert_eq!(routed.policy_digest, "a".repeat(64));
+        assert_eq!(routed.provider, BACKEND);
+    }
+}
+
+#[test]
+fn a_routed_wave_refuses_a_task_without_a_frozen_route() {
+    let source = plan_source(&[]);
+    let (_dir, mut runtime, plan) = activated_run(&source);
+    let profile = profile(&source, None);
+    let host = FakeHost::default();
+    let before = summarize(&runtime);
+    let routes = RouteTable::new().with("a", route("host-a"));
+
+    let error = dispatch_routed_wave(&mut runtime, &plan, &profile, &host, 0, &routes, None)
+        .expect_err("task b has no route");
+
+    assert_eq!(error.code(), "routing.dispatch.route");
+    assert_eq!(error.task(), Some("b"));
+    assert!(error.reserved().is_empty());
+    assert!(
+        host.created().is_empty(),
+        "the route table is checked before anything is written"
+    );
+    assert_eq!(
+        summarize(&runtime),
+        before,
+        "a refused wave commits nothing"
+    );
+}
+
+#[test]
+fn a_mismatched_resolved_model_stops_before_the_prompt() {
+    let source = plan_source(&[]);
+    let (_dir, mut runtime, plan) = activated_run(&source);
+    // A target of one admits only `a`, so the mismatch is the wave's first event.
+    let profile = profile(&source, Some(1));
+    let mut host = FakeHost::default();
+    host.create_model(ModelRef::new(BACKEND, "some-other-model"));
+    let routes = RouteTable::new().with("a", route("host-a"));
+
+    let error = dispatch_routed_wave(&mut runtime, &plan, &profile, &host, 0, &routes, None)
+        .expect_err("the host answered with another model");
+
+    assert_eq!(error.code(), "routing.dispatch.host");
+    assert!(error.reserved().is_empty());
+    assert_eq!(error.task(), Some("a"));
+    match error {
+        DispatchError::Host { ambiguity, .. } => {
+            assert!(
+                matches!(ambiguity, SpawnRecord::Recorded),
+                "the unsettled spawn must be journaled: {ambiguity:?}"
+            );
+        }
+        other => panic!("expected a host error, got {other:?}"),
+    }
+    assert!(
+        host.prompts().is_empty(),
+        "a route the host did not honour is never prompted"
+    );
+
+    let snapshot = runtime.snapshot().expect("snapshot");
+    assert!(
+        snapshot.run().events().iter().any(|event| matches!(
+            &event.kind,
+            EventKind::Trusted(TrustedAction::SpawnAmbiguous(id)) if id == &attempt("a", 1)
+        )),
+        "the unsettled spawn is in the journal, not only in the report"
+    );
+    assert_eq!(snapshot.run().dispatches(), 1);
+}
+
+#[test]
+fn an_unreported_model_dispatches_without_evidence() {
+    let source = plan_source(&[]);
+    let (_dir, mut runtime, plan) = activated_run(&source);
+    let profile = profile(&source, None);
+    let mut host = FakeHost::default();
+    host.omit_model();
+    let routes = RouteTable::new()
+        .with("a", route("host-a"))
+        .with("b", route("host-b"));
+
+    let report = dispatch_routed_wave(&mut runtime, &plan, &profile, &host, 0, &routes, None)
+        .expect("an absent model identity is not a refusal");
+
+    assert_eq!(report.reserved.len(), 2);
+    for reserved in &report.reserved {
+        let dispatch = reserved
+            .route
+            .as_ref()
+            .expect("the route is still recorded");
+        assert_eq!(dispatch.evidence, RouteEvidence::Unreported);
+        assert_eq!(dispatch.evidence.as_str(), "unreported");
+    }
+    let created = host.created();
+    assert_eq!(created[0].model, ModelRef::new(BACKEND, "host-a"));
+    assert_eq!(created[1].model, ModelRef::new(BACKEND, "host-b"));
+    assert_eq!(host.prompts().len(), 2);
+}
+
+#[test]
+fn a_plain_wave_fails_closed_once_routing_is_active() {
+    let source = plan_source(&[]);
+    let (_dir, mut runtime, plan) = activated_run(&source);
+    let profile = profile(&source, None);
+    let host = FakeHost::default();
+    let before = summarize(&runtime);
+
+    let error = dispatch_wave(&mut runtime, &plan, &profile, &host, 0, None)
+        .expect_err("an active policy forbids a plain reservation");
+
+    assert_eq!(error.code(), "routing.dispatch.reserve");
+    assert_eq!(error.task(), Some("a"));
+    assert!(error.reserved().is_empty());
+    assert!(
+        host.created().is_empty(),
+        "nothing reaches the host without a route"
+    );
+    assert_eq!(summarize(&runtime), before);
 }

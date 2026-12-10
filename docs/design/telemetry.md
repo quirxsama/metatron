@@ -50,7 +50,7 @@ Envelope (every observation):
 | `run_id` | string | The run the observation belongs to. |
 | `attempt_id` | object or null | `{ "run_id", "task", "number" }` when the observation is attempt-scoped. |
 | `role` | `conductor` or `worker` | Which side of the run produced the observation. |
-| `model` | string or null | Model the observation is about; null means unknown, never "default". |
+| `model` | string or null | Model the observation is about; null means unknown, never "default". For a routed wave this is the requested route on `spawn_requested` and the host's resolved model on `spawn_confirmed`, `prompt_requested` and `prompt_accepted` when the host reported one. |
 | `provider` | string or null | Provider id; null means unknown. |
 | `event` | object | `{ "kind": "...", ... }`, see below. |
 
