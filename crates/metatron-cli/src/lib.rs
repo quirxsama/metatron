@@ -19,7 +19,7 @@ use std::{
 };
 
 use metatron_core::{
-    lifecycle::{ObjectFormat, RunContext},
+    lifecycle::{ObjectFormat, RouteBinding, RouteIntent, RoutingActivation, RunContext},
     plan::ValidatedPlan,
     routing::{
         capability::{self, HostSnapshot},
@@ -43,7 +43,10 @@ const USAGE: Error = Error(
     "usage",
     "Use validate PLAN [--emit-v2|--governance], init PLAN, status, \
      routing compile --preset PRESET --plan PLAN [--snapshot FILE] [--overrides FILE] \
-     [--out FILE] [--check], routing preview --policy POLICY --plan PLAN, or \
+     [--out FILE] [--check], routing preview --policy POLICY --plan PLAN, \
+     routing activate --policy POLICY --run-dir DIR --source SOURCE --baseline FULL_OID \
+     --repo ASSIGNED --run-id ID, routing reserve --policy POLICY --task TASK \
+     [--intent primary|fallback|escalation] [--index N] with the same run flags, or \
      routing status --run-dir DIR --source SOURCE --baseline FULL_OID --repo ASSIGNED \
      --run-id ID. \
      Init and status require --source SOURCE --baseline FULL_OID \
@@ -210,6 +213,8 @@ fn routing(mut args: impl Iterator<Item = OsString>) -> Result<Response, Failure
     match args.next().as_deref().and_then(|arg| arg.to_str()) {
         Some("compile") => routing_compile(args),
         Some("preview") => routing_preview(args),
+        Some("activate") => routing_activate(args),
+        Some("reserve") => routing_reserve(args),
         Some("status") => routing_status(args),
         _ => Err(USAGE.into()),
     }
@@ -336,6 +341,20 @@ const CLOCK_UNAVAILABLE: &str = "routing.clock.unavailable";
 const POLICY_AMBIGUOUS: &str = "routing.status.policy_ambiguous";
 /// The run directory's `routing/` archive could not be enumerated.
 const ARCHIVE_UNREADABLE: &str = "routing.status.archive_unreadable";
+/// `routing activate`: the compiled policy belongs to another plan.
+const ROUTING_PLAN_MISMATCH: &str = "routing.activate.plan_mismatch";
+/// `routing activate`: the run plan cannot be summarized.
+const ROUTING_PLAN_DIGEST: &str = "routing.activate.plan_digest_unavailable";
+/// `routing activate`: the immutable artifact could not be published.
+const ROUTING_ARCHIVE_FAILED: &str = "routing.activate.archive_failed";
+/// `routing reserve` before an activation.
+const ROUTING_ACTIVATION_REQUIRED: &str = "routing.reserve.activation_required";
+/// `routing reserve` with a policy other than the active one.
+const ROUTING_POLICY_MISMATCH: &str = "routing.reserve.policy_mismatch";
+/// `routing reserve` for a slot the policy does not freeze.
+const ROUTING_ROUTE_UNAVAILABLE: &str = "routing.reserve.route_unavailable";
+/// The archived file does not match the digest the journal activated.
+const ROUTING_ARCHIVE_MISMATCH: &str = "routing.status.policy_mismatch";
 
 /// `metatron routing preview --policy POLICY --plan PLAN` (§3.4, §3.5, §3.9).
 ///
@@ -372,6 +391,7 @@ fn routing_preview(mut args: impl Iterator<Item = OsString>) -> Result<Response,
             json!({
                 "task": decision.task(),
                 "intent": decision.intent().as_str(),
+                "chain_index": decision.chain_index(),
                 "ref": {
                     "provider": decision.provider(),
                     "model": decision.model(),
@@ -387,6 +407,197 @@ fn routing_preview(mut args: impl Iterator<Item = OsString>) -> Result<Response,
         "expired": report.expired(),
         "decisions": decisions,
     })))
+}
+
+/// `metatron routing activate --policy POLICY --run-dir DIR ...` (§6.3, §6.4).
+///
+/// Verifies the artifact against the run plan, publishes the immutable
+/// content-addressed copy first, and only then commits the activation event that
+/// opts this run into checkpoint version 4. Nothing is dispatched, and live
+/// routing still needs the host's served-model proof.
+fn routing_activate(mut args: impl Iterator<Item = OsString>) -> Result<Response, Failure> {
+    let mut policy_path = None;
+    let mut rest = Vec::new();
+    while let Some(arg) = args.next() {
+        if arg.to_str() == Some("--policy") {
+            assign(&mut policy_path, args.next())?;
+        } else {
+            rest.push(arg);
+        }
+    }
+    let policy_path = policy_path.ok_or(USAGE)?;
+    let binding = Binding::parse_run_dir(rest.into_iter())?;
+
+    let source = read_artifact(&policy_path)?;
+    let artifact = PolicyArtifact::parse(&source).map_err(preview_failure)?;
+
+    let (store, state, context, format) = binding.bound()?;
+    require_native_checkpoint(&state)?;
+    let mut runtime = Runtime::open(store, context, format);
+    let (revision, plan_digest) = {
+        let snapshot = runtime.snapshot().map_err(|_| CHECKPOINT)?;
+        let plan_digest = compile::plan_digest(snapshot.run().validated_plan()).map_err(|_| {
+            status_refusal(
+                ROUTING_PLAN_DIGEST,
+                "the run plan could not be summarized for the activation",
+            )
+        })?;
+        (snapshot.revision(), plan_digest)
+    };
+    if artifact.plan_digest() != plan_digest {
+        return Err(RoutingFailure::refusal(
+            RefusalClass::UnsupportedEdition,
+            ROUTING_PLAN_MISMATCH,
+            "the policy was compiled for a different plan",
+            None,
+        ));
+    }
+
+    let digest = artifact.policy_digest().to_owned();
+    // §6.4: the immutable artifact is archived before the journal names it. A
+    // later journal refusal leaves an unreferenced artifact, which is inert.
+    let artifact_name = archive_policy(&state, &source, &digest)?;
+    let activation = RoutingActivation {
+        policy_digest: digest.clone(),
+        plan_digest: plan_digest.clone(),
+        actor: "cli".to_owned(),
+        evidence: artifact_name.clone(),
+    };
+    let committed = runtime
+        .activate_routing(revision, activation)
+        .map_err(routing_runtime_error)?;
+    Ok(Response::Json(json!({
+        "activated": true,
+        "policy_digest": digest,
+        "plan_digest": plan_digest,
+        "revision": committed.revision,
+        "artifact": format!("routing/{artifact_name}"),
+    })))
+}
+
+/// `metatron routing reserve --policy POLICY --task TASK ...` (§6.3, §6.4).
+///
+/// Reserves one ready task under the run's already active policy. The frozen
+/// route is chosen from the same artifact's preview; a slot the artifact does not
+/// freeze is refused rather than inferred. Reservation, route marker and the
+/// persistence acknowledgement publish in one journal transaction. No worker is
+/// launched here.
+fn routing_reserve(mut args: impl Iterator<Item = OsString>) -> Result<Response, Failure> {
+    let (mut policy_path, mut task) = (None, None);
+    let (mut intent, mut chain_index) = (RouteIntent::Primary, 0u8);
+    let mut rest = Vec::new();
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--policy") => assign(&mut policy_path, args.next())?,
+            Some("--task") => {
+                if task.is_some() {
+                    return Err(USAGE.into());
+                }
+                task = Some(operand(args.next())?.into_string().map_err(|_| USAGE)?);
+            }
+            Some("--intent") => {
+                let value = operand(args.next())?.into_string().map_err(|_| USAGE)?;
+                intent = match value.as_str() {
+                    "primary" => RouteIntent::Primary,
+                    "fallback" => RouteIntent::Fallback,
+                    "escalation" => RouteIntent::Escalation,
+                    _ => return Err(USAGE.into()),
+                };
+            }
+            Some("--index") => {
+                let value = operand(args.next())?.into_string().map_err(|_| USAGE)?;
+                chain_index = value.parse().map_err(|_| USAGE)?;
+            }
+            _ => rest.push(arg),
+        }
+    }
+    let policy_path = policy_path.ok_or(USAGE)?;
+    let task = task.ok_or(USAGE)?;
+    let binding = Binding::parse_run_dir(rest.into_iter())?;
+
+    let source = read_artifact(&policy_path)?;
+    let artifact = PolicyArtifact::parse(&source).map_err(preview_failure)?;
+
+    let (store, state, context, format) = binding.bound()?;
+    require_native_checkpoint(&state)?;
+    let mut runtime = Runtime::open(store, context, format);
+    let (revision, active, route, provider, model) = {
+        let snapshot = runtime.snapshot().map_err(|_| CHECKPOINT)?;
+        let run = snapshot.run();
+        let active = run.routing_policy_digest().ok_or_else(|| {
+            RoutingFailure::refusal(
+                RefusalClass::InvalidInput,
+                ROUTING_ACTIVATION_REQUIRED,
+                "the run has no active routing policy; activate one first",
+                None,
+            )
+        })?;
+        if active != artifact.policy_digest() {
+            return Err(RoutingFailure::refusal(
+                RefusalClass::InvalidInput,
+                ROUTING_POLICY_MISMATCH,
+                "the policy is not the run's active policy",
+                None,
+            ));
+        }
+        let report = artifact
+            .preview(run.validated_plan(), now_unix_s()?)
+            .map_err(preview_failure)?;
+        let wanted = preview_intent(intent);
+        let decision = report
+            .decisions()
+            .iter()
+            .find(|decision| {
+                decision.task() == task
+                    && decision.intent() == wanted
+                    && decision.chain_index() == chain_index
+            })
+            .ok_or_else(|| {
+                RoutingFailure::refusal(
+                    RefusalClass::InvalidInput,
+                    ROUTING_ROUTE_UNAVAILABLE,
+                    "the policy freezes no matching route for this task",
+                    Some(&task),
+                )
+            })?;
+        let (provider, model) = (decision.provider().to_owned(), decision.model().to_owned());
+        (
+            snapshot.revision(),
+            active.to_owned(),
+            RouteBinding {
+                intent,
+                chain_index,
+                provider: provider.clone(),
+                model: model.clone(),
+            },
+            provider,
+            model,
+        )
+    };
+
+    let committed = runtime
+        .reserve_routed(revision, &task, route)
+        .map_err(routing_runtime_error)?;
+    Ok(Response::Json(json!({
+        "reserved": true,
+        "policy_digest": active,
+        "revision": committed.revision,
+        "attempt": {
+            "task": committed.value.attempt.task,
+            "number": committed.value.attempt.number,
+        },
+        "intent": intent.as_str(),
+        "chain_index": chain_index,
+        "ref": {"provider": provider, "model": model},
+    })))
+}
+
+fn preview_intent(intent: RouteIntent) -> preview::PreviewIntent {
+    match intent {
+        RouteIntent::Primary => preview::PreviewIntent::Primary,
+        RouteIntent::Fallback => preview::PreviewIntent::Fallback,
+        RouteIntent::Escalation => preview::PreviewIntent::Escalation,
+    }
 }
 
 /// `metatron routing status --run-dir DIR ...`.
@@ -405,14 +616,50 @@ fn routing_status(args: impl Iterator<Item = OsString>) -> Result<Response, Fail
         .snapshot()
         .map_err(|_| CHECKPOINT)?;
     let run = snapshot.run();
-    let policy = archived_policy(Path::new(&state).join("routing"), now_unix_s()?)?;
+    let now = now_unix_s()?;
+    let dir = Path::new(&state).join("routing");
+    let active = run.routing_policy_digest();
+    let policy = match active {
+        Some(digest) => activated_policy(dir, digest, now)?,
+        None => archived_policy(dir, now)?,
+    };
     Ok(Response::Json(json!({
         "run_id": run.context().run_id,
         "state": run.run_state(),
         "revision": snapshot.revision(),
         "ready": run.ready(),
+        "active_policy_digest": active,
         "policy": policy,
     })))
+}
+
+/// The artifact the journal's activation names.
+///
+/// Once a run is activated the journal, not the directory, says which policy is
+/// authoritative: only `policy-<digest>.json` for that digest is considered. A
+/// missing artifact is reported as missing rather than substituted with another
+/// archived file.
+fn activated_policy(dir: PathBuf, digest: &str, now_unix_s: u64) -> Result<Value, Failure> {
+    let path = dir.join(format!("policy-{digest}.json"));
+    let source = match read_bounded(&path, preview::MAX_ARTIFACT_BYTES) {
+        Ok(source) => source,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(json!({"policy_digest": digest, "artifact_missing": true}));
+        }
+        Err(_) => return Err(artifact_unreadable()),
+    };
+    let artifact = PolicyArtifact::parse(&source).map_err(preview_failure)?;
+    if artifact.policy_digest() != digest {
+        return Err(status_refusal(
+            ROUTING_ARCHIVE_MISMATCH,
+            "the archived artifact does not match the active policy digest",
+        ));
+    }
+    Ok(json!({
+        "policy_digest": artifact.policy_digest(),
+        "valid_until_unix_s": artifact.valid_until_unix_s(),
+        "expired": artifact.is_expired(now_unix_s),
+    }))
 }
 
 /// The unique archived policy under `<run-dir>/routing/`, or `null`.
@@ -496,6 +743,83 @@ fn status_refusal(code: &'static str, message: impl Into<String>) -> Failure {
 
 fn preview_failure(error: PreviewError) -> Failure {
     RoutingFailure::refusal(error.class(), error.code(), error.message(), None)
+}
+
+/// Publishes the §6.4 content-addressed artifact before the activation event.
+///
+/// The directory and file are owner-only, the write is one create-new file
+/// followed by a rename, and an existing file is accepted only when it parses to
+/// the same digest. A temp file from an interrupted run is left alone: the next
+/// attempt uses its own process id.
+fn archive_policy(state: &str, source: &str, digest: &str) -> Result<String, Failure> {
+    let dir = Path::new(state).join("routing");
+    ensure_policy_dir(&dir)?;
+    let name = format!("policy-{digest}.json");
+    let path = dir.join(&name);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(archive_failed());
+            }
+            let existing = read_bounded(&path, preview::MAX_ARTIFACT_BYTES)
+                .map_err(|_| artifact_unreadable())?;
+            let artifact = PolicyArtifact::parse(&existing).map_err(preview_failure)?;
+            if artifact.policy_digest() != digest {
+                return Err(archive_failed());
+            }
+            return Ok(name);
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err(archive_failed()),
+    }
+
+    let temp = dir.join(format!(".policy-{digest}.{}.tmp", std::process::id()));
+    let written = (|| -> io::Result<()> {
+        let mut file = File::from(rustix::fs::open(
+            &temp,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::from(0o600),
+        )?);
+        file.write_all(source.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&temp, &path)?;
+        File::open(&dir)?.sync_all()?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temp);
+        return Err(archive_failed());
+    }
+    Ok(name)
+}
+
+fn ensure_policy_dir(dir: &Path) -> Result<(), Failure> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => verify_policy_dir(&meta),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            rustix::fs::mkdir(dir, Mode::from(0o700)).map_err(|_| archive_failed())?;
+            let meta = fs::symlink_metadata(dir).map_err(|_| archive_failed())?;
+            verify_policy_dir(&meta)
+        }
+        Err(_) => Err(archive_failed()),
+    }
+}
+
+fn verify_policy_dir(meta: &fs::Metadata) -> Result<(), Failure> {
+    if !meta.is_dir()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o7777 != 0o700
+    {
+        return Err(archive_failed());
+    }
+    Ok(())
+}
+
+fn archive_failed() -> Failure {
+    status_refusal(
+        ROUTING_ARCHIVE_FAILED,
+        "the policy artifact could not be published under the run directory",
+    )
 }
 
 /// The wall clock a report is compared against (§3.4 reads no clock at compile;
@@ -747,6 +1071,20 @@ fn runtime_error(error: RuntimeError) -> Error {
             Error("lifecycle_rejected", "Run or plan identity was rejected.")
         }
         _ => CHECKPOINT,
+    }
+}
+
+/// Surfaces a journal refusal by its own stable code instead of collapsing every
+/// lifecycle error into one Community refusal.
+fn routing_runtime_error(error: RuntimeError) -> Failure {
+    match error {
+        RuntimeError::Lifecycle(refusal) => RoutingFailure::refusal(
+            RefusalClass::for_code(refusal.code()),
+            refusal.code(),
+            refusal.to_string(),
+            None,
+        ),
+        other => Failure::Community(runtime_error(other)),
     }
 }
 

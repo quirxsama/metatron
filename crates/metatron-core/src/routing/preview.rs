@@ -104,6 +104,10 @@ impl PreviewIntent {
 pub struct PreviewDecision {
     task: String,
     intent: PreviewIntent,
+    /// Position inside the intent's own chain: the primary is `0`, the
+    /// fallbacks are `1..`, and the escalation is `0` because it is a chain of
+    /// one. The intent plus this index names one entry unambiguously.
+    chain_index: u8,
     provider: String,
     model: String,
     reason: String,
@@ -116,6 +120,11 @@ impl PreviewDecision {
 
     pub fn intent(&self) -> PreviewIntent {
         self.intent
+    }
+
+    /// The entry's position in the chain its intent names (§3.5).
+    pub fn chain_index(&self) -> u8 {
+        self.chain_index
     }
 
     pub fn provider(&self) -> &str {
@@ -285,21 +294,27 @@ impl PolicyArtifact {
                     task.id
                 ))
             })?;
-            let mut push = |entry: &WireEntry, intent: PreviewIntent| {
+            let mut push = |entry: &WireEntry, intent: PreviewIntent, chain_index: u8| {
                 decisions.push(PreviewDecision {
                     task: decision.task.clone(),
                     intent,
+                    chain_index,
                     provider: entry.model.provider.clone(),
                     model: entry.model.model.clone(),
                     reason: decision.reason.clone(),
                 });
             };
-            push(&decision.primary, PreviewIntent::Primary);
-            for fallback in &decision.fallbacks {
-                push(fallback, PreviewIntent::Fallback);
+            push(&decision.primary, PreviewIntent::Primary, 0);
+            for (offset, fallback) in decision.fallbacks.iter().enumerate() {
+                let chain_index = u8::try_from(offset + 1).map_err(|_| {
+                    PreviewError::invalid(
+                        "the policy's fallback chain is deeper than one byte can index",
+                    )
+                })?;
+                push(fallback, PreviewIntent::Fallback, chain_index);
             }
             if let Some(escalation) = &decision.escalation {
-                push(escalation, PreviewIntent::Escalation);
+                push(escalation, PreviewIntent::Escalation, 0);
             }
         }
 

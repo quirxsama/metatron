@@ -9,6 +9,15 @@
 //! `unsupported lifecycle checkpoint version` before a single event is
 //! replayed, so the stricter record and field bounds that shipped with the
 //! budget journal can never reject a stored version 1 or 2 event as malformed.
+//!
+//! Version 4 is opt-in and exists only for a run that activated a compiled
+//! routing policy. An unrouted run keeps writing version 3 byte-for-byte, and
+//! a version 3 journal cannot carry routing events. Activation freezes one
+//! policy digest before the first dispatch; every later reservation records the
+//! exact route it bound. Routing records observation, not authority to dispatch
+//! on its own: a routed reservation still needs the ordinary persistence
+//! acknowledgement, and a live route still needs the host's own served-model
+//! evidence.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -19,6 +28,10 @@ use crate::plan::{Mode, Plan, Role, Task, ValidatedPlan, scopes_overlap};
 use crate::worktree::evidence_path;
 
 const CHECKPOINT_VERSION: u32 = 3;
+/// Opt-in schema for a run that activated a compiled routing policy. It adds
+/// one activation event and pairs every routed reservation with its route
+/// binding; version 3 remains the default and is unchanged.
+pub(crate) const ROUTING_CHECKPOINT_VERSION: u32 = 4;
 const MAX_ATTEMPTS: u8 = 3;
 const MAX_VERIFICATIONS_PER_ATTEMPT: u8 = 2;
 const MAX_VERIFICATION_FIELD_BYTES: usize = 512;
@@ -88,6 +101,102 @@ pub struct AttemptId {
 pub struct Reservation {
     pub attempt: AttemptId,
     pub sequence: u64,
+}
+
+/// Which entry of the compiled decision a routed reservation bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteIntent {
+    Primary,
+    Fallback,
+    Escalation,
+}
+
+impl RouteIntent {
+    /// The stable wire value the route marker and the CLI use.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Fallback => "fallback",
+            Self::Escalation => "escalation",
+        }
+    }
+}
+
+/// The operator's activation of one compiled policy for this run.
+///
+/// `plan_digest` must be recomputed from the run's validated plan during
+/// replay; a stored digest alone is never trusted. Activation is accounting and
+/// dispatch routing only: it grants no verification, integration or host
+/// authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutingActivation {
+    /// Lowercase 64-character SHA-256 of the compiled policy artifact.
+    pub policy_digest: String,
+    /// Lowercase 64-character digest of the run's validated plan, recomputed.
+    pub plan_digest: String,
+    /// Non-blank, fewer than 96 bytes.
+    pub actor: String,
+    /// Non-blank, at most 512 bytes.
+    pub evidence: String,
+}
+
+/// The route a reservation bound, recorded immediately after its `Reserved`
+/// event. Its presence is what distinguishes a routed v4 reservation from a
+/// plain v3 one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutedReservation {
+    pub reservation: Reservation,
+    /// Must equal the active policy digest.
+    pub policy_digest: String,
+    pub intent: RouteIntent,
+    /// Position inside the decision's primary/fallback chain, at most 8.
+    pub chain_index: u8,
+    /// Non-blank, at most 128 bytes.
+    pub provider: String,
+    /// Non-blank, at most 128 bytes.
+    pub model: String,
+}
+
+/// Routing journal events. They are deliberately not [`TrustedAction`]s: only
+/// this module's transitions may append them, so no adapter or control surface
+/// can activate routing by deserializing a payload as an attestation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum RoutingEvent {
+    Activated(RoutingActivation),
+    Reserved(RoutedReservation),
+}
+
+/// A caller-supplied route for the next routed reservation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteBinding {
+    pub intent: RouteIntent,
+    pub chain_index: u8,
+    pub provider: String,
+    pub model: String,
+}
+
+const MAX_ROUTE_CHAIN_INDEX: u8 = 8;
+const MAX_ROUTE_ACTOR_BYTES: usize = 96;
+const MAX_ROUTE_EVIDENCE_BYTES: usize = 512;
+const MAX_ROUTE_REF_BYTES: usize = 128;
+
+fn digest_hex(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn route_binding_valid(chain_index: u8, provider: &str, model: &str) -> bool {
+    chain_index <= MAX_ROUTE_CHAIN_INDEX
+        && nonblank(provider)
+        && provider.len() <= MAX_ROUTE_REF_BYTES
+        && nonblank(model)
+        && model.len() <= MAX_ROUTE_REF_BYTES
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -543,6 +652,9 @@ pub enum EventKind {
     /// Budget accounting only, with the same limits as
     /// [`Self::BudgetApproved`].
     BudgetRecorded(BudgetRecord),
+    /// Opt-in version 4 routing state. Not a [`TrustedAction`]: only
+    /// [`Run::activate_routing`] and [`Run::reserve_routed`] append it.
+    Routing(RoutingEvent),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -595,6 +707,11 @@ impl Checkpoint {
 pub struct LifecycleError(&'static str);
 
 impl LifecycleError {
+    /// The stable refusal code this error carries.
+    pub fn code(&self) -> &'static str {
+        self.0
+    }
+
     /// Refusal returned when a live checkout binding is presented to the
     /// archived replay path.
     ///
@@ -625,6 +742,29 @@ impl LifecycleError {
     /// `reserve` is refused because a frozen ceiling or its unknown-attempt cap
     /// is exhausted.
     pub const BUDGET_EXHAUSTED: Self = Self("budget_exhausted");
+    /// The activation payload is malformed or its plan digest does not match
+    /// the run's validated plan.
+    pub const ROUTING_ACTIVATION_INVALID: Self = Self("routing_activation_invalid");
+    /// A routing policy is already active for this run.
+    pub const ROUTING_ACTIVATION_REPEATED: Self = Self("routing_activation_repeated");
+    /// Routing can only be activated before the first dispatch and outside a
+    /// recovery fence.
+    pub const ROUTING_ACTIVATION_LATE: Self = Self("routing_activation_late");
+    /// A plain reservation is refused once routing is active; use a routed
+    /// reservation.
+    pub const ROUTING_REQUIRED: Self = Self("routing_required");
+    /// A routed reservation needs an active routing policy first.
+    pub const ROUTING_ACTIVATION_REQUIRED: Self = Self("routing_activation_required");
+    /// The route binding is blank, over-long or names an out-of-range index.
+    pub const ROUTING_BINDING_INVALID: Self = Self("routing_binding_invalid");
+    /// A routing event appears in a journal version that cannot carry it.
+    pub const ROUTING_EVENTS_REQUIRE_VERSION: Self =
+        Self("routing_events_require_checkpoint_version_four");
+    /// The routed journal is inconsistent: a reservation lacks its marker, a
+    /// marker names another policy, or an activation is missing at version 4.
+    pub const ROUTING_MISMATCH: Self = Self("routing_mismatch");
+    /// A version 4 journal contains no activation event.
+    pub const ROUTING_JOURNAL_INVALID: Self = Self("routing_journal_invalid");
 }
 
 impl fmt::Display for LifecycleError {
@@ -754,12 +894,27 @@ fn refines(previous: Option<u64>, next: Option<u64>) -> bool {
     previous.is_none_or(|before| next.is_some_and(|after| after >= before))
 }
 
+/// The active compiled policy for a routed run.
+#[derive(Debug)]
+struct ActiveRouting {
+    policy_digest: String,
+}
+
 #[derive(Debug)]
 pub struct Run {
     plan: ValidatedPlan,
     context: RunContext,
     mode: Mode,
     state: RunState,
+    /// The schema this journal is written with. It starts at 3 and only an
+    /// activation moves it to 4; replay adopts the stored version.
+    schema: u32,
+    /// `Some` once a routing activation was recorded.
+    routing: Option<ActiveRouting>,
+    /// A routed reservation recorded its `Reserved` event but its route marker
+    /// has not been seen yet. Only a transient replay window: a checkpoint is
+    /// written after the pair.
+    routed_pending: Option<Reservation>,
     tasks: BTreeMap<String, Progress>,
     approvals: BTreeSet<(Option<String>, String)>,
     open: BTreeMap<String, OpenAttempt>,
@@ -812,6 +967,9 @@ impl Run {
             mode: plan.plan().mode,
             plan,
             context,
+            schema: CHECKPOINT_VERSION,
+            routing: None,
+            routed_pending: None,
             tasks,
             state: RunState::Running,
             approvals: BTreeSet::new(),
@@ -831,7 +989,13 @@ impl Run {
 
     pub fn checkpoint(&self) -> Checkpoint {
         Checkpoint {
-            version: CHECKPOINT_VERSION,
+            // The stored version is 3 until the run opts into routing; the
+            // activation itself is what makes this journal a version 4 one.
+            version: if self.routing.is_some() {
+                ROUTING_CHECKPOINT_VERSION
+            } else {
+                self.schema
+            },
             context: self.context.clone(),
             plan: self.plan.plan().clone(),
             events: self.events.clone(),
@@ -865,11 +1029,11 @@ impl Run {
             events,
         } = checkpoint;
         require(
-            version == CHECKPOINT_VERSION,
+            version == CHECKPOINT_VERSION || version == ROUTING_CHECKPOINT_VERSION,
             "unsupported lifecycle checkpoint version",
         )?;
         require(context == observed, "recovery context mismatch")?;
-        Self::rebuild(context, plan, events, object_format)
+        Self::rebuild(context, plan, events, object_format, version)
     }
 
     /// Rebuild the state machine from the journal alone. The caller has already
@@ -881,14 +1045,44 @@ impl Run {
         plan: Plan,
         events: Vec<Event>,
         object_format: ObjectFormat,
+        version: u32,
     ) -> Result<Self> {
         let plan =
             ValidatedPlan::new(plan).map_err(|_| LifecycleError("invalid checkpoint plan"))?;
         let mut run = Self::new(plan, context, object_format)?;
+        run.schema = version;
+        // A version 3 journal predates routing state entirely, so it may not
+        // smuggle a routing event past the version check and flip itself to 4
+        // during replay. Version 4 may carry them; their own ordering rules
+        // run in `record_routing`.
+        require_lifecycle(
+            version == ROUTING_CHECKPOINT_VERSION
+                || !events
+                    .iter()
+                    .any(|event| matches!(event.kind, EventKind::Routing(_))),
+            LifecycleError::ROUTING_EVENTS_REQUIRE_VERSION,
+        )?;
         for event in events {
             run.record(event)?;
         }
+        run.finish_replay()?;
         Ok(run)
+    }
+
+    /// Refuse a journal that ended inside a routed transaction or, at version
+    /// 4, without the activation that justified the version.
+    fn finish_replay(&self) -> Result<()> {
+        require_lifecycle(
+            self.routed_pending.is_none(),
+            LifecycleError::ROUTING_MISMATCH,
+        )?;
+        if self.schema == ROUTING_CHECKPOINT_VERSION {
+            require_lifecycle(
+                self.routing.is_some(),
+                LifecycleError::ROUTING_JOURNAL_INVALID,
+            )?;
+        }
+        Ok(())
     }
 
     pub(crate) fn start_recovery(&mut self) -> Result<()> {
@@ -964,6 +1158,18 @@ impl Run {
 
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    /// The validated plan this run was admitted under.
+    pub fn validated_plan(&self) -> &ValidatedPlan {
+        &self.plan
+    }
+
+    /// The active compiled policy digest, once routing was activated.
+    pub fn routing_policy_digest(&self) -> Option<&str> {
+        self.routing
+            .as_ref()
+            .map(|routing| routing.policy_digest.as_str())
     }
 
     pub fn dispatches(&self) -> usize {
@@ -1071,6 +1277,7 @@ impl Run {
     /// before any dispatch, slot or journal change.
     pub fn reserve(&mut self, task: &str) -> Result<Reservation> {
         let attempts = self.progress(task)?.attempts;
+        require_lifecycle(self.routing.is_none(), LifecycleError::ROUTING_REQUIRED)?;
         require(
             self.ready().contains(&task),
             "task is not in the next ready batch",
@@ -1086,6 +1293,138 @@ impl Run {
         };
         self.append(EventKind::Reserved(reservation.clone()))?;
         Ok(reservation)
+    }
+
+    /// Activate one compiled routing policy for this run, before any dispatch.
+    ///
+    /// This opts the journal into version 4. The plan digest is recomputed from
+    /// the validated plan, so an activation cannot name a policy compiled for a
+    /// different plan. A run activates once; a later activation, a routed
+    /// journal without one, and a version 3 journal carrying routing events are
+    /// all refused on replay. Activation itself launches nothing.
+    pub fn activate_routing(&mut self, activation: RoutingActivation) -> Result<()> {
+        require_lifecycle(
+            self.schema == CHECKPOINT_VERSION,
+            LifecycleError::ROUTING_ACTIVATION_REPEATED,
+        )?;
+        require_lifecycle(
+            self.routing.is_none(),
+            LifecycleError::ROUTING_ACTIVATION_REPEATED,
+        )?;
+        require_lifecycle(
+            self.dispatches == 0 && self.open.is_empty() && self.reconcile.is_empty(),
+            LifecycleError::ROUTING_ACTIVATION_LATE,
+        )?;
+        self.validate_activation(&activation)?;
+        self.append(EventKind::Routing(RoutingEvent::Activated(activation)))?;
+        Ok(())
+    }
+
+    /// Reserve a task under the active routing policy and record the exact
+    /// route in the same transaction as the reservation.
+    ///
+    /// The route marker is not authority to spawn: the caller still needs the
+    /// ordinary [`TrustedAction::ReservationPersisted`] acknowledgement, and a
+    /// live host still has to prove which model actually served the work. The
+    /// binding is recorded as given; this method does not check it against the
+    /// compiled artifact, only that its shape and the active digest match.
+    pub fn reserve_routed(&mut self, task: &str, binding: RouteBinding) -> Result<Reservation> {
+        let policy_digest = self
+            .routing
+            .as_ref()
+            .ok_or(LifecycleError::ROUTING_ACTIVATION_REQUIRED)?
+            .policy_digest
+            .clone();
+        require_lifecycle(
+            route_binding_valid(binding.chain_index, &binding.provider, &binding.model),
+            LifecycleError::ROUTING_BINDING_INVALID,
+        )?;
+        let attempts = self.progress(task)?.attempts;
+        require(
+            self.ready().contains(&task),
+            "task is not in the next ready batch",
+        )?;
+        self.check_budget_exhaustion()?;
+        let reservation = Reservation {
+            attempt: AttemptId {
+                run_id: self.context.run_id.clone(),
+                task: task.into(),
+                number: attempts + 1,
+            },
+            sequence: self.next_sequence(),
+        };
+        self.append(EventKind::Reserved(reservation.clone()))?;
+        self.append(EventKind::Routing(RoutingEvent::Reserved(
+            RoutedReservation {
+                reservation: reservation.clone(),
+                policy_digest,
+                intent: binding.intent,
+                chain_index: binding.chain_index,
+                provider: binding.provider,
+                model: binding.model,
+            },
+        )))?;
+        Ok(reservation)
+    }
+
+    fn validate_activation(&self, activation: &RoutingActivation) -> Result<()> {
+        require_lifecycle(
+            digest_hex(&activation.policy_digest),
+            LifecycleError::ROUTING_ACTIVATION_INVALID,
+        )?;
+        require_lifecycle(
+            digest_hex(&activation.plan_digest)
+                && crate::routing::compile::plan_digest(&self.plan)
+                    .is_ok_and(|digest| digest == activation.plan_digest),
+            LifecycleError::ROUTING_ACTIVATION_INVALID,
+        )?;
+        require_lifecycle(
+            nonblank(&activation.actor) && activation.actor.len() < MAX_ROUTE_ACTOR_BYTES,
+            LifecycleError::ROUTING_ACTIVATION_INVALID,
+        )?;
+        require_lifecycle(
+            nonblank(&activation.evidence) && activation.evidence.len() <= MAX_ROUTE_EVIDENCE_BYTES,
+            LifecycleError::ROUTING_ACTIVATION_INVALID,
+        )
+    }
+
+    fn record_routing(&mut self, event: &RoutingEvent) -> Result<()> {
+        match event {
+            RoutingEvent::Activated(activation) => {
+                require_lifecycle(
+                    self.routing.is_none(),
+                    LifecycleError::ROUTING_ACTIVATION_REPEATED,
+                )?;
+                require_lifecycle(
+                    self.dispatches == 0 && self.open.is_empty() && self.reconcile.is_empty(),
+                    LifecycleError::ROUTING_ACTIVATION_LATE,
+                )?;
+                self.validate_activation(activation)?;
+                self.routing = Some(ActiveRouting {
+                    policy_digest: activation.policy_digest.clone(),
+                });
+            }
+            RoutingEvent::Reserved(routed) => {
+                let active = self
+                    .routing
+                    .as_ref()
+                    .ok_or(LifecycleError::ROUTING_MISMATCH)?;
+                require_lifecycle(
+                    routed.policy_digest == active.policy_digest,
+                    LifecycleError::ROUTING_MISMATCH,
+                )?;
+                require_lifecycle(
+                    self.routed_pending.as_ref() == Some(&routed.reservation),
+                    LifecycleError::ROUTING_MISMATCH,
+                )?;
+                require_lifecycle(
+                    route_binding_valid(routed.chain_index, &routed.provider, &routed.model),
+                    LifecycleError::ROUTING_BINDING_INVALID,
+                )?;
+                self.routed_pending = None;
+            }
+        }
+        Ok(())
     }
 
     pub fn apply_trusted(&mut self, action: TrustedAction) -> Result<()> {
@@ -1188,6 +1527,14 @@ impl Run {
 
     fn record(&mut self, event: Event) -> Result<()> {
         require(event.sequence == self.next_sequence(), "out-of-order event")?;
+        // A routed reservation and its route marker are one transaction. Any
+        // event between them would leave a reservation whose route cannot be
+        // recovered, so replay refuses before dispatching on the kind.
+        require_lifecycle(
+            self.routed_pending.is_none()
+                || matches!(event.kind, EventKind::Routing(RoutingEvent::Reserved(_))),
+            LifecycleError::ROUTING_MISMATCH,
+        )?;
         match &event.kind {
             EventKind::Reserved(reservation) => self.record_reservation(reservation)?,
             EventKind::Trusted(action) => self.record_trusted(action)?,
@@ -1210,6 +1557,7 @@ impl Run {
             }
             EventKind::BudgetApproved(approval) => self.record_budget_approval(approval)?,
             EventKind::BudgetRecorded(record) => self.record_budget_record(record)?,
+            EventKind::Routing(event) => self.record_routing(event)?,
         }
         self.events.push(event);
         Ok(())
@@ -1233,6 +1581,9 @@ impl Run {
         progress.attempts = id.number;
         progress.state = TaskState::Ready;
         self.dispatches += 1;
+        if self.routing.is_some() {
+            self.routed_pending = Some(reservation.clone());
+        }
         self.open.insert(
             id.task.clone(),
             OpenAttempt {
@@ -1516,7 +1867,7 @@ impl Run {
                 output += u128::from(estimate.output_tokens);
             }
         }
-        require_budget(
+        require_lifecycle(
             cost <= u128::from(ceiling.cost_micros)
                 && input <= u128::from(ceiling.input_tokens)
                 && output <= u128::from(ceiling.output_tokens)
@@ -1536,7 +1887,7 @@ impl Run {
     }
 
     fn record_budget_approval(&mut self, approval: &BudgetApproval) -> Result<()> {
-        require_budget(
+        require_lifecycle(
             nonblank(&approval.attempt)
                 && budget_field(&approval.actor)
                 && budget_field(&approval.evidence)
@@ -1546,13 +1897,13 @@ impl Run {
         )?;
         let id = self.budget_attempt(&approval.attempt)?;
         match &self.budget_ceiling {
-            Some(frozen) => require_budget(
+            Some(frozen) => require_lifecycle(
                 frozen == &approval.ceiling,
                 LifecycleError::BUDGET_CEILING_FROZEN,
             )?,
             None => self.budget_ceiling = Some(approval.ceiling.clone()),
         }
-        require_budget(
+        require_lifecycle(
             self.budgets
                 .get(&id)
                 .is_none_or(|budget| budget.estimate.is_none()),
@@ -1569,7 +1920,7 @@ impl Run {
     }
 
     fn record_budget_record(&mut self, record: &BudgetRecord) -> Result<()> {
-        require_budget(
+        require_lifecycle(
             nonblank(&record.attempt)
                 && budget_field(&record.actor)
                 && budget_field(&record.evidence),
@@ -1579,17 +1930,17 @@ impl Run {
             .budget_ceiling
             .as_ref()
             .ok_or(LifecycleError::BUDGET_CEILING_MISSING)?;
-        require_budget(
+        require_lifecycle(
             budget_currency(&record.currency),
             LifecycleError::BUDGET_RECORD_INVALID,
         )?;
         let id = self.budget_attempt(&record.attempt)?;
-        require_budget(
+        require_lifecycle(
             record.currency == ceiling.currency,
             LifecycleError::BUDGET_CURRENCY_MISMATCH,
         )?;
         let budget = self.budgets.get(&id);
-        require_budget(
+        require_lifecycle(
             budget.is_none_or(|budget| budget.records < MAX_BUDGET_RECORDS_PER_ATTEMPT),
             LifecycleError::BUDGET_RECORD_INVALID,
         )?;
@@ -1599,7 +1950,7 @@ impl Run {
             output_tokens: record.output_tokens,
         };
         if let Some(previous) = budget.and_then(|budget| budget.recorded) {
-            require_budget(
+            require_lifecycle(
                 previous.refines(figures),
                 LifecycleError::BUDGET_RECORD_CONTRADICTION,
             )?;
@@ -1929,11 +2280,11 @@ impl ArchivedRun {
             events,
         } = checkpoint;
         require(
-            version == CHECKPOINT_VERSION,
+            version == CHECKPOINT_VERSION || version == ROUTING_CHECKPOINT_VERSION,
             "unsupported lifecycle checkpoint version",
         )?;
         Ok(Self {
-            run: Run::rebuild(context, plan, events, object_format)?,
+            run: Run::rebuild(context, plan, events, object_format, version)?,
         })
     }
 
@@ -2023,7 +2374,7 @@ fn require(condition: bool, message: &'static str) -> Result<()> {
     }
 }
 
-fn require_budget(condition: bool, error: LifecycleError) -> Result<()> {
+fn require_lifecycle(condition: bool, error: LifecycleError) -> Result<()> {
     if condition { Ok(()) } else { Err(error) }
 }
 
@@ -2308,9 +2659,9 @@ mod tests {
         let mut run = fresh("tree-A");
         let _ = reserve(&mut run, "A");
         let mut future = tampered(&stored(&run));
-        future["version"] = json!(CHECKPOINT_VERSION + 1);
+        future["version"] = json!(ROUTING_CHECKPOINT_VERSION + 1);
         let future: Checkpoint = serde_json::from_value(future).unwrap();
-        assert_eq!(future.version(), CHECKPOINT_VERSION + 1);
+        assert_eq!(future.version(), ROUTING_CHECKPOINT_VERSION + 1);
 
         let archived =
             ArchivedRun::replay_readonly(future.clone(), None, ObjectFormat::Sha1).unwrap_err();
@@ -3050,5 +3401,199 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    fn plan_digest_of(run: &Run) -> String {
+        crate::routing::compile::plan_digest(run.validated_plan()).unwrap()
+    }
+
+    fn activation(run: &Run, policy: &str) -> RoutingActivation {
+        RoutingActivation {
+            policy_digest: policy.into(),
+            plan_digest: plan_digest_of(run),
+            actor: "operator".into(),
+            evidence: "policy-file".into(),
+        }
+    }
+
+    fn route(index: u8) -> RouteBinding {
+        RouteBinding {
+            intent: RouteIntent::Primary,
+            chain_index: index,
+            provider: "host-m-a".into(),
+            model: "model-a".into(),
+        }
+    }
+
+    fn routed(run: &mut Run, task: &str) -> Reservation {
+        let reservation = run.reserve_routed(task, route(0)).unwrap();
+        run.apply_trusted(TrustedAction::ReservationPersisted(reservation.clone()))
+            .unwrap();
+        reservation
+    }
+
+    #[test]
+    fn activation_opts_a_run_into_version_four_and_routes_the_reservation() {
+        let mut run = fresh("tree-A");
+        let policy = "b".repeat(64);
+        let start = activation(&run, &policy);
+        run.activate_routing(start).unwrap();
+        assert_eq!(run.routing_policy_digest(), Some(policy.as_str()));
+
+        let _ = routed(&mut run, "A");
+        let checkpoint = stored(&run);
+        assert_eq!(checkpoint.version(), ROUTING_CHECKPOINT_VERSION);
+        // activation, Reserved, routed marker, ReservationPersisted
+        assert_eq!(checkpoint.events().len(), 4);
+
+        let archived = ArchivedRun::replay_readonly(checkpoint, None, ObjectFormat::Sha1).unwrap();
+        assert_eq!(
+            archived.run().routing_policy_digest(),
+            Some(policy.as_str())
+        );
+        assert_eq!(archived.run().dispatches(), 1);
+        assert_eq!(archived.run().occupied_slots(), 1);
+        // One parallel slot is occupied by the routed attempt.
+        assert_eq!(archived.run().ready(), vec!["B"]);
+    }
+
+    #[test]
+    fn an_unrouted_run_keeps_the_version_three_checkpoint() {
+        let mut run = fresh("tree-A");
+        let _ = reserve(&mut run, "A");
+        assert_eq!(stored(&run).version(), CHECKPOINT_VERSION);
+    }
+
+    #[test]
+    fn a_version_three_journal_refuses_routing_events() {
+        let mut run = fresh("tree-A");
+        let start = activation(&run, &"b".repeat(64));
+        run.activate_routing(start).unwrap();
+        let _ = routed(&mut run, "A");
+
+        let mut downgraded = tampered(&stored(&run));
+        downgraded["version"] = json!(CHECKPOINT_VERSION);
+        let downgraded: Checkpoint = serde_json::from_value(downgraded).unwrap();
+        let error = ArchivedRun::replay_readonly(downgraded, None, ObjectFormat::Sha1).unwrap_err();
+        assert_eq!(error, LifecycleError::ROUTING_EVENTS_REQUIRE_VERSION);
+    }
+
+    #[test]
+    fn activation_requires_the_run_plan_digest_and_a_clean_journal() {
+        let mut run = fresh("tree-A");
+        let mut wrong = activation(&run, &"b".repeat(64));
+        wrong.plan_digest = "c".repeat(64);
+        assert_eq!(
+            run.activate_routing(wrong).unwrap_err(),
+            LifecycleError::ROUTING_ACTIVATION_INVALID
+        );
+
+        let mut short = activation(&run, &"b".repeat(64));
+        short.policy_digest = "not-a-digest".into();
+        assert_eq!(
+            run.activate_routing(short).unwrap_err(),
+            LifecycleError::ROUTING_ACTIVATION_INVALID
+        );
+
+        let _ = reserve(&mut run, "A");
+        let late = activation(&run, &"b".repeat(64));
+        assert_eq!(
+            run.activate_routing(late).unwrap_err(),
+            LifecycleError::ROUTING_ACTIVATION_LATE
+        );
+    }
+
+    #[test]
+    fn activation_is_refused_twice_and_plain_reserve_then_fails_closed() {
+        let mut run = fresh("tree-A");
+        let first = activation(&run, &"b".repeat(64));
+        run.activate_routing(first.clone()).unwrap();
+        assert_eq!(
+            run.activate_routing(first).unwrap_err(),
+            LifecycleError::ROUTING_ACTIVATION_REPEATED
+        );
+        assert_eq!(
+            run.reserve("A").unwrap_err(),
+            LifecycleError::ROUTING_REQUIRED
+        );
+    }
+
+    #[test]
+    fn a_routed_reservation_requires_activation_and_valid_binding() {
+        let mut run = fresh("tree-A");
+        assert_eq!(
+            run.reserve_routed("A", route(0)).unwrap_err(),
+            LifecycleError::ROUTING_ACTIVATION_REQUIRED
+        );
+
+        let start = activation(&run, &"b".repeat(64));
+        run.activate_routing(start).unwrap();
+
+        let mut blank = route(0);
+        blank.provider = " ".into();
+        assert_eq!(
+            run.reserve_routed("A", blank).unwrap_err(),
+            LifecycleError::ROUTING_BINDING_INVALID
+        );
+
+        let mut long = route(0);
+        long.model = "m".repeat(129);
+        assert_eq!(
+            run.reserve_routed("A", long).unwrap_err(),
+            LifecycleError::ROUTING_BINDING_INVALID
+        );
+
+        assert_eq!(
+            run.reserve_routed("A", route(9)).unwrap_err(),
+            LifecycleError::ROUTING_BINDING_INVALID
+        );
+        assert_eq!(
+            serde_json::to_value(RouteIntent::Fallback).unwrap(),
+            json!("fallback")
+        );
+    }
+
+    #[test]
+    fn a_version_four_journal_requires_an_activation() {
+        let run = fresh("tree-A");
+        let mut empty = tampered(&stored(&run));
+        empty["version"] = json!(ROUTING_CHECKPOINT_VERSION);
+        let empty: Checkpoint = serde_json::from_value(empty).unwrap();
+        assert_eq!(
+            ArchivedRun::replay_readonly(empty, None, ObjectFormat::Sha1).unwrap_err(),
+            LifecycleError::ROUTING_JOURNAL_INVALID
+        );
+    }
+
+    #[test]
+    fn a_routed_reservation_must_be_immediately_followed_by_its_marker() {
+        let mut run = fresh("tree-A");
+        let start = activation(&run, &"b".repeat(64));
+        run.activate_routing(start).unwrap();
+        let _ = routed(&mut run, "A");
+
+        let mut dangling = tampered(&stored(&run));
+        // Keep the activation and the `Reserved` event, drop the routed marker
+        // and its later persistence acknowledgement: the journal ends inside
+        // the routed transaction.
+        dangling["events"].as_array_mut().unwrap().truncate(2);
+        let dangling: Checkpoint = serde_json::from_value(dangling).unwrap();
+        let error = ArchivedRun::replay_readonly(dangling, None, ObjectFormat::Sha1).unwrap_err();
+        assert_eq!(error, LifecycleError::ROUTING_MISMATCH);
+    }
+
+    #[test]
+    fn a_routed_marker_must_name_the_active_policy() {
+        let mut run = fresh("tree-A");
+        let start = activation(&run, &"b".repeat(64));
+        run.activate_routing(start).unwrap();
+        let _ = routed(&mut run, "A");
+
+        let mut mismatched = tampered(&stored(&run));
+        let events = mismatched["events"].as_array_mut().unwrap();
+        events[2]["kind"]["routing"]["reserved"]["policy_digest"] = json!("c".repeat(64));
+        let mismatched: Checkpoint = serde_json::from_value(mismatched).unwrap();
+        let error = ArchivedRun::replay_readonly(mismatched, None, ObjectFormat::Sha1).unwrap_err();
+        assert_eq!(error, LifecycleError::ROUTING_MISMATCH);
     }
 }

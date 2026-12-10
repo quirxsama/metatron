@@ -795,12 +795,14 @@ fn routing_preview_reports_the_frozen_decisions_of_a_compiled_policy() {
             {
                 "task": "build",
                 "intent": "primary",
+                "chain_index": 0,
                 "ref": {"provider": "opencode", "model": "host-m-a"},
                 "reason": "route:forge-default",
             },
             {
                 "task": "build",
                 "intent": "fallback",
+                "chain_index": 1,
                 "ref": {"provider": "opencode", "model": "host-m-b"},
                 "reason": "route:forge-default",
             },
@@ -972,5 +974,184 @@ fn routing_status_reports_the_run_and_any_archived_policy_without_writing() {
         fs::read_dir(&routing_dir).unwrap().count(),
         2,
         "status changed the archive"
+    );
+}
+
+impl Routing {
+    /// One `routing activate|reserve` command bound to `repo`'s run directory.
+    fn run_command(&self, subcommand: &str, repo: &Repo) -> Command {
+        let mut cmd = cli();
+        cmd.args(["routing", subcommand])
+            .arg("--run-dir")
+            .arg(&repo.state)
+            .arg("--repo")
+            .arg(&repo.assigned)
+            .arg("--baseline")
+            .arg(&repo.baseline)
+            .arg("--source")
+            .arg(&repo.source)
+            .arg("--run-id")
+            .arg("entry-run");
+        cmd
+    }
+}
+
+#[test]
+fn routing_activation_archives_the_policy_then_opts_the_run_into_version_four() {
+    let repo = Repo::new("sha1");
+    fs::write(&repo.plan, ROUTING_PLAN).unwrap();
+    let routing = Routing::new();
+    let (policy, compiled) = routing.compiled("policy.json", Some(&routing.snapshot));
+    success(output(&mut repo.run("init")));
+
+    let mut activate = routing.run_command("activate", &repo);
+    activate.arg("--policy").arg(&policy);
+    let report = success(output(&mut activate));
+    assert_eq!(report["activated"], true);
+    assert_eq!(report["policy_digest"], compiled["policy_digest"]);
+    assert_eq!(report["plan_digest"].as_str().unwrap().len(), 64);
+    assert_eq!(report["revision"], 1);
+
+    let digest = compiled["policy_digest"].as_str().unwrap();
+    let artifact = repo.state.join(format!("routing/policy-{digest}.json"));
+    assert_eq!(fs::read(&artifact).unwrap(), fs::read(&policy).unwrap());
+    assert_eq!(
+        fs::symlink_metadata(&artifact)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    // Status names the journal's active digest and verifies that one artifact.
+    let status = success(output(&mut routing.run_command("status", &repo)));
+    assert_eq!(status["active_policy_digest"], digest);
+    assert_eq!(status["policy"]["policy_digest"], digest);
+    assert_eq!(status["revision"], 1);
+
+    // Only the activation opted this run into version 4.
+    let checkpoint: Value =
+        serde_json::from_slice(&fs::read(repo.state.join("checkpoint.json")).unwrap()).unwrap();
+    assert_eq!(checkpoint["version"], 4);
+
+    // A second activation is refused and changes nothing on disk.
+    let before = tree(&repo.state);
+    refusal(output(&mut activate), 2, "routing_activation_repeated");
+    assert_eq!(tree(&repo.state), before);
+
+    // A missing artifact is reported as missing, never substituted.
+    fs::remove_file(&artifact).unwrap();
+    let missing = success(output(&mut routing.run_command("status", &repo)));
+    assert_eq!(missing["active_policy_digest"], digest);
+    assert_eq!(missing["policy"]["artifact_missing"], true);
+}
+
+#[test]
+fn routing_activation_refuses_a_foreign_plan_before_writing_anything() {
+    // The repo plan is Lite while the compiled policy belongs to ROUTING_PLAN.
+    let repo = Repo::new("sha1");
+    let routing = Routing::new();
+    let (policy, _compiled) = routing.compiled("policy.json", None);
+    success(output(&mut repo.run("init")));
+    let before = tree(&repo.state);
+
+    let mut activate = routing.run_command("activate", &repo);
+    activate.arg("--policy").arg(&policy);
+    refusal(output(&mut activate), 5, "routing.activate.plan_mismatch");
+    assert_eq!(tree(&repo.state), before, "a refusal wrote a file");
+
+    let checkpoint: Value =
+        serde_json::from_slice(&fs::read(repo.state.join("checkpoint.json")).unwrap()).unwrap();
+    assert_eq!(checkpoint["version"], 3);
+}
+
+#[test]
+fn routing_reserve_binds_the_frozen_route_and_refuses_other_slots() {
+    let repo = Repo::new("sha1");
+    fs::write(&repo.plan, ROUTING_PLAN).unwrap();
+    let routing = Routing::new();
+    let (policy, compiled) = routing.compiled("policy.json", Some(&routing.snapshot));
+    success(output(&mut repo.run("init")));
+
+    let mut before = routing.run_command("reserve", &repo);
+    before
+        .arg("--policy")
+        .arg(&policy)
+        .arg("--task")
+        .arg("build");
+    refusal(
+        output(&mut before),
+        2,
+        "routing.reserve.activation_required",
+    );
+
+    let mut activate = routing.run_command("activate", &repo);
+    activate.arg("--policy").arg(&policy);
+    success(output(&mut activate));
+
+    let mut reserve = routing.run_command("reserve", &repo);
+    reserve
+        .arg("--policy")
+        .arg(&policy)
+        .arg("--task")
+        .arg("build");
+    let reserved = success(output(&mut reserve));
+    assert_eq!(reserved["policy_digest"], compiled["policy_digest"]);
+    assert_eq!(reserved["intent"], "primary");
+    assert_eq!(reserved["chain_index"], 0);
+    assert_eq!(
+        reserved["ref"],
+        json!({"provider": "opencode", "model": "host-m-a"})
+    );
+    assert_eq!(reserved["attempt"], json!({"task": "build", "number": 1}));
+    // Activation plus Reserved, route marker and acknowledgement.
+    assert_eq!(reserved["revision"], 4);
+
+    // The policy freezes one fallback; a deeper index is refused, not guessed.
+    let mut missing = routing.run_command("reserve", &repo);
+    missing
+        .arg("--policy")
+        .arg(&policy)
+        .arg("--task")
+        .arg("build")
+        .args(["--intent", "fallback", "--index", "2"]);
+    refusal(output(&mut missing), 2, "routing.reserve.route_unavailable");
+
+    // A different policy over the same plan is not the active one.
+    let second = routing.scratch.path().join("second-snapshot.json");
+    let mut snapshot: Value = serde_json::from_str(ROUTING_SNAPSHOT).unwrap();
+    snapshot["observed_at_unix_s"] = json!(1_700_000_500u64);
+    fs::write(&second, snapshot.to_string()).unwrap();
+    let (other, other_report) = routing.compiled("other-policy.json", Some(&second));
+    assert_ne!(other_report["policy_digest"], compiled["policy_digest"]);
+    let mut foreign = routing.run_command("reserve", &repo);
+    foreign
+        .arg("--policy")
+        .arg(&other)
+        .arg("--task")
+        .arg("build");
+    refusal(output(&mut foreign), 2, "routing.reserve.policy_mismatch");
+
+    // The routed run no longer accepts a plain reservation.
+    let checkpoint: Value =
+        serde_json::from_slice(&fs::read(repo.state.join("checkpoint.json")).unwrap()).unwrap();
+    let events = checkpoint["events"].as_array().unwrap();
+    assert_eq!(events.len(), 4);
+    assert_eq!(
+        events[0]["kind"]["routing"]["activated"]["policy_digest"],
+        compiled["policy_digest"]
+    );
+    assert_eq!(
+        events[2]["kind"]["routing"]["reserved"]["intent"],
+        "primary"
+    );
+    assert_eq!(
+        events[2]["kind"]["routing"]["reserved"]["provider"],
+        "opencode"
+    );
+    assert_eq!(
+        events[2]["kind"]["routing"]["reserved"]["model"],
+        "host-m-a"
     );
 }

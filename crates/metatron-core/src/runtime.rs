@@ -6,8 +6,9 @@ use crate::{
     lifecycle::{
         BudgetApproval, BudgetRecord, Checkpoint, Event, EventKind, LifecycleError,
         MAX_BUDGET_APPROVALS, MAX_BUDGET_RECORDS_PER_ATTEMPT, MAX_RELEASE_PATH_LIST_BYTES,
-        MAX_SETTLEMENT_PATH_LIST_BYTES, ObjectFormat, Reservation, Run, RunContext, RunState,
-        TerminalObservation, TrustedAction, Verification, WorkerIdentity, WorkerReport,
+        MAX_SETTLEMENT_PATH_LIST_BYTES, ObjectFormat, Reservation, RouteBinding, RoutingActivation,
+        RoutingEvent, Run, RunContext, RunState, TerminalObservation, TrustedAction, Verification,
+        WorkerIdentity, WorkerReport,
     },
     plan::ValidatedPlan,
     store::{CheckpointStore, StoreError},
@@ -228,6 +229,39 @@ impl Runtime {
         self.require_live()?;
         self.update(expected, |run| {
             let reservation = run.reserve(task)?;
+            run.apply_trusted(TrustedAction::ReservationPersisted(reservation.clone()))?;
+            Ok(reservation)
+        })
+    }
+
+    /// Opt this run into checkpoint version 4 routing and freeze one compiled
+    /// policy digest. Live-only: activation is a durable decision, not a
+    /// journal-only budget write.
+    pub fn activate_routing(
+        &mut self,
+        expected: Revision,
+        activation: RoutingActivation,
+    ) -> Result<Committed<()>> {
+        self.require_live()?;
+        self.update(expected, move |run| {
+            run.activate_routing(activation)?;
+            Ok(())
+        })
+    }
+
+    /// Reserve under the active routing policy. The reservation, its route
+    /// marker and the persistence acknowledgement publish in one checkpoint
+    /// transaction, so an observer never sees a routed reservation without its
+    /// route.
+    pub fn reserve_routed(
+        &mut self,
+        expected: Revision,
+        task: &str,
+        binding: RouteBinding,
+    ) -> Result<Committed<Reservation>> {
+        self.require_live()?;
+        self.update(expected, move |run| {
+            let reservation = run.reserve_routed(task, binding)?;
             run.apply_trusted(TrustedAction::ReservationPersisted(reservation.clone()))?;
             Ok(reservation)
         })
@@ -632,6 +666,14 @@ fn write_floor(kind: &EventKind) -> Floor {
         EventKind::WorkerReported(_)
         | EventKind::BudgetApproved(_)
         | EventKind::BudgetRecorded(_) => Floor::Additive,
+        // The activation settles run-wide routing state and is written before
+        // any dispatch, so it must remain writable at the recovery floor. A
+        // routed marker never stands alone: its `Reserved` event is `Check` and
+        // already dominates the pair.
+        EventKind::Routing(event) => match event {
+            RoutingEvent::Activated(_) => Floor::Hard,
+            RoutingEvent::Reserved(_) => Floor::Additive,
+        },
         // The recovery fence is booked by `hard_capacity`'s recovery credit and
         // is appended only while a session is opened or replayed.
         EventKind::RecoveryStarted => Floor::Hard,
@@ -758,8 +800,8 @@ mod tests {
         lifecycle::{
             ArtifactFingerprint, AttemptId, BudgetCeiling, BudgetEstimate, BudgetStatus,
             BudgetTotals, CheckObservation, CheckOutcome, Event, FailedWorktree, Integration,
-            MAX_SETTLEMENT_PATHS, ObjectFormat, ReviewObservation, ReviewOutcome, TaskState, Usage,
-            WorkerExit,
+            MAX_SETTLEMENT_PATHS, ObjectFormat, ROUTING_CHECKPOINT_VERSION, ReviewObservation,
+            ReviewOutcome, RouteIntent, TaskState, Usage, WorkerExit,
         },
         plan::Role,
     };
@@ -2918,5 +2960,128 @@ mod tests {
         let journal_view = journal.snapshot().unwrap();
         assert_eq!(journal_view.revision(), paused);
         assert_eq!(recovery_events(journal_view.run()), 1);
+    }
+
+    fn routing_activation(runtime: &Runtime, policy: &str) -> RoutingActivation {
+        let snapshot = runtime.snapshot().unwrap();
+        let plan_digest =
+            crate::routing::compile::plan_digest(snapshot.run().validated_plan()).unwrap();
+        RoutingActivation {
+            policy_digest: policy.into(),
+            plan_digest,
+            actor: "operator".into(),
+            evidence: "policy-file".into(),
+        }
+    }
+
+    fn primary_route() -> RouteBinding {
+        RouteBinding {
+            intent: RouteIntent::Primary,
+            chain_index: 0,
+            provider: "host-m-a".into(),
+            model: "model-a".into(),
+        }
+    }
+
+    #[test]
+    fn activation_opts_the_stored_journal_into_version_four() {
+        let (directory, mut runtime) = fixture();
+        let revision = runtime.snapshot().unwrap().revision();
+        let committed = runtime
+            .activate_routing(revision, routing_activation(&runtime, &"b".repeat(64)))
+            .unwrap();
+        assert_eq!(committed.revision, revision + 1);
+
+        let stored: Checkpoint = serde_json::from_slice(&checkpoint_bytes(&directory)).unwrap();
+        assert_eq!(stored.version(), ROUTING_CHECKPOINT_VERSION);
+
+        let reopened = reopen(&directory, &runtime);
+        let snapshot = reopened.snapshot().unwrap();
+        assert_eq!(
+            snapshot.run().routing_policy_digest(),
+            Some("b".repeat(64).as_str())
+        );
+        assert_eq!(snapshot.revision(), revision + 1);
+    }
+
+    #[test]
+    fn a_routed_reservation_publishes_marker_and_acknowledgement_atomically() {
+        let (directory, mut runtime) = fixture();
+        let activation_revision = runtime.snapshot().unwrap().revision();
+        let activated = runtime
+            .activate_routing(
+                activation_revision,
+                routing_activation(&runtime, &"b".repeat(64)),
+            )
+            .unwrap();
+        assert_eq!(activated.revision, activation_revision + 1);
+
+        let reserved = runtime
+            .reserve_routed(activated.revision, "a", primary_route())
+            .unwrap();
+        assert_eq!(reserved.revision, activation_revision + 4);
+        assert_eq!(reserved.value.attempt.task, "a");
+
+        let mut reopened = reopen(&directory, &runtime);
+        let snapshot = reopened.snapshot().unwrap();
+        assert_eq!(snapshot.revision(), activation_revision + 4);
+        let kinds: Vec<&EventKind> = snapshot.run().events().iter().map(|e| &e.kind).collect();
+        assert!(matches!(
+            kinds[0],
+            EventKind::Routing(RoutingEvent::Activated(_))
+        ));
+        assert!(matches!(kinds[1], EventKind::Reserved(_)));
+        assert!(matches!(
+            kinds[2],
+            EventKind::Routing(RoutingEvent::Reserved(_))
+        ));
+        assert!(matches!(
+            kinds[3],
+            EventKind::Trusted(TrustedAction::ReservationPersisted(_))
+        ));
+        assert_eq!(snapshot.run().dispatches(), 1);
+        assert_eq!(snapshot.run().occupied_slots(), 1);
+
+        // Plain reservation is closed once routing is active.
+        assert_eq!(
+            reopened
+                .reserve(snapshot.revision(), "b")
+                .unwrap_err()
+                .to_string(),
+            "routing_required"
+        );
+    }
+
+    #[test]
+    fn an_invalid_activation_publishes_nothing() {
+        let (directory, mut runtime) = fixture();
+        let before = checkpoint_bytes(&directory);
+        let revision = runtime.snapshot().unwrap().revision();
+        let mut activation = routing_activation(&runtime, &"b".repeat(64));
+        activation.plan_digest = "c".repeat(64);
+        let error = runtime.activate_routing(revision, activation).unwrap_err();
+        assert_eq!(error.to_string(), "routing_activation_invalid");
+        assert_eq!(checkpoint_bytes(&directory), before);
+    }
+
+    #[test]
+    fn journal_only_refuses_routing_writes_and_leaves_the_checkpoint_byte_identical() {
+        let (directory, live) = fixture();
+        let mut journal = journal_only(&directory, &live);
+        let before = checkpoint_bytes(&directory);
+        let revision = journal.snapshot().unwrap().revision();
+        let activation = routing_activation(&live, &"b".repeat(64));
+        assert_journal_only(
+            journal.activate_routing(revision, activation).map(|_| ()),
+            &directory,
+            &before,
+        );
+        assert_journal_only(
+            journal
+                .reserve_routed(revision, "a", primary_route())
+                .map(|_| ()),
+            &directory,
+            &before,
+        );
     }
 }
