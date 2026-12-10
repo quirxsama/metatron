@@ -65,6 +65,7 @@
 
 mod auth;
 mod client;
+pub mod conductor;
 mod error;
 mod sse;
 mod transport;
@@ -75,6 +76,10 @@ mod wire;
 mod testing;
 
 pub use client::OpenCodeHost;
+pub use conductor::{
+    CODE_HOST, CODE_RESERVE, CODE_SNAPSHOT, DEFAULT_MODEL_ID, DispatchError, Host,
+    MAX_PROMPT_BYTES, ReservedTask, TRUNCATED_MARKER, WaveReport, dispatch_wave,
+};
 pub use error::HostError;
 pub use sse::{
     DEDUPE_WINDOW, EventKind, EventStream, HostEvent, MAX_EVENT_BYTES, MAX_EVENT_LINE_BYTES,

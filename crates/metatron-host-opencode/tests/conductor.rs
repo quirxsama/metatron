@@ -1,0 +1,612 @@
+//! The conductor's one-wave loop: admitted wave -> durable reservation -> host
+//! session and prompt.
+//!
+//! Every test drives `dispatch_wave` through a [`FakeHost`], so no socket, no
+//! clock and no network is involved: the host seam is the only external effect
+//! and it is recorded. The run state lives in a private `0700` directory under
+//! the process temporary directory (`TMPDIR`) and is removed when the guard
+//! drops, matching the pattern in `metatron-core/tests/runtime.rs`. `tempfile`
+//! is not a dependency of this crate, so the directory is created here.
+
+use std::{
+    cell::RefCell,
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use metatron_core::{
+    lifecycle::{ObjectFormat, RunContext, TrustedAction},
+    plan::ValidatedPlan,
+    routing::{
+        preset::Preset,
+        profile::{HermesProfile, ProfileSpec, ResolvedProfile, resolve_spec},
+        swarm::HoldReason,
+    },
+    runtime::{Attestation, Runtime, RuntimeError},
+    store::{CheckpointStore, StoreError},
+};
+use metatron_host_opencode::{
+    Admission, DispatchError, Host, HostError, MAX_PROMPT_BYTES, ModelRef, Prompt, ReservedTask,
+    SessionId, SessionSpec, SessionState, WaveReport, dispatch_wave,
+};
+use serde_json::json;
+
+const RUN_ID: &str = "run";
+const BACKEND: &str = "opencode";
+const WORKTREE: &str = "/tmp/opencode/worktree";
+
+// ---------------------------------------------------------------------------
+// Private state directory
+// ---------------------------------------------------------------------------
+
+/// A `0700` directory under `TMPDIR`, removed on drop.
+struct StateDir {
+    path: PathBuf,
+}
+
+impl StateDir {
+    fn new(label: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        for _ in 0..8 {
+            let attempt = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "metatron-conductor-{}-{label}-{attempt}",
+                std::process::id()
+            ));
+            match create_private(&path) {
+                Ok(()) => return Self { path },
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("could not create {}: {err}", path.display()),
+            }
+        }
+        panic!("could not create a private state directory under TMPDIR");
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[cfg(unix)]
+fn create_private(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder.create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private(path: &Path) -> std::io::Result<()> {
+    fs::create_dir(path)
+}
+
+impl Drop for StateDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+fn context() -> RunContext {
+    RunContext {
+        run_id: RUN_ID.into(),
+        backend: BACKEND.into(),
+        worktree: WORKTREE.into(),
+    }
+}
+
+/// Two independent FORGE tasks with disjoint write scopes.
+///
+/// `approvals` is the plan-level approval list: a declared approval that is
+/// never attested keeps `Run::ready` empty, and an attested one doubles as the
+/// capacity filler for the exhaustion test.
+fn plan_source(approvals: &[&str]) -> String {
+    let mut value = json!({
+        "mode": "Standard",
+        "run_id": RUN_ID,
+        "max_parallel": 2,
+        "max_dispatches": 6,
+        "tasks": [
+            {
+                "id": "a", "role": "FORGE", "archangel": "MICHAEL",
+                "goal": "implement the alpha slice",
+                "depends_on": [], "reads": ["src/shared.rs"],
+                "writes": ["src/alpha.rs"], "checks": ["cargo test -p alpha"],
+                "skills": []
+            },
+            {
+                "id": "b", "role": "FORGE", "archangel": "MICHAEL",
+                "goal": "implement the beta slice",
+                "depends_on": [], "reads": [],
+                "writes": ["src/beta.rs"], "checks": ["cargo test -p beta"],
+                "skills": []
+            }
+        ]
+    });
+    if !approvals.is_empty() {
+        value["approvals"] = json!(approvals);
+    }
+    value.to_string()
+}
+
+fn parse_plan(source: &str) -> ValidatedPlan {
+    ValidatedPlan::parse(source).expect("plan fixture parses")
+}
+
+fn preset() -> Preset {
+    let value = json!({
+        "preset_version": 1,
+        "preset_id": "conductor",
+        "selection_mode": "preferred",
+        "unknown_capability_policy": "allow_unknown",
+        "fallback": {
+            "on_route_failure": "next_fallback",
+            "on_attempt_failure": "retry_same",
+            "max_fallbacks": 1,
+            "max_escalations": 1
+        },
+        "spend": {},
+        "models": [{
+            "id": "worker",
+            "provider": "opencode",
+            "model": "host-model",
+            "cost_tier": "standard",
+            "family": { "value": "fam", "source": "operator_declared" }
+        }],
+        "routes": [{
+            "route_id": "forge",
+            "role": "FORGE",
+            "primary": "worker",
+            "independence": "identity_only"
+        }]
+    });
+    Preset::parse(&value.to_string()).expect("preset fixture parses")
+}
+
+fn profile(source: &str, target_parallel: Option<usize>) -> ResolvedProfile {
+    let spec = ProfileSpec::of(HermesProfile::LightningFast);
+    let spec = match target_parallel {
+        Some(target) => spec.with_target_parallel(target),
+        None => *spec,
+    };
+    resolve_spec(&spec, &parse_plan(source), &preset()).expect("profile resolves")
+}
+
+/// A fresh run plus the plan value the conductor needs.
+///
+/// `Runtime::create` consumes its plan and a live run only exposes the plan
+/// through the journal, so the fixture parses the same source twice; the two
+/// values are equal by construction.
+fn run_fixture(source: &str) -> (StateDir, Runtime, ValidatedPlan) {
+    let dir = StateDir::new("run");
+    let runtime = Runtime::create(
+        CheckpointStore::new(dir.path()).expect("store"),
+        parse_plan(source),
+        context(),
+        ObjectFormat::Sha1,
+    )
+    .expect("run created");
+    (dir, runtime, parse_plan(source))
+}
+
+/// A run whose checkpoint is filled with one attested run-level approval.
+///
+/// The approval actor carries the filler bytes, so the fill granularity is one
+/// byte and no capacity constant has to be known. `None` means the fill itself
+/// does not fit, which also means no reservation can.
+fn filled_run(source: &str, filler: usize) -> Option<(StateDir, Runtime, ValidatedPlan)> {
+    let dir = StateDir::new("filled");
+    let mut runtime = Runtime::create(
+        CheckpointStore::new(dir.path()).expect("store"),
+        parse_plan(source),
+        context(),
+        ObjectFormat::Sha1,
+    )
+    .expect("run created");
+    let approval = TrustedAction::Approve {
+        task: None,
+        approval: "start".into(),
+        actor: format!("x{}", "y".repeat(filler)),
+    };
+    runtime
+        .attest(0, Attestation::from_trusted_driver(approval))
+        .ok()?;
+    Some((dir, runtime, parse_plan(source)))
+}
+
+// ---------------------------------------------------------------------------
+// Fake host
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct FakeInner {
+    created: Vec<SessionSpec>,
+    models: Vec<(SessionId, ModelRef)>,
+    prompts: Vec<(SessionId, String)>,
+    fail_create_at: Option<usize>,
+    fail_prompt_at: Option<usize>,
+}
+
+/// Records every host call and synthesises the host's answers.
+///
+/// An admission without an id would not be an admission, so the fake answers
+/// with a stable per-prompt id, exactly as the live host does.
+#[derive(Default)]
+struct FakeHost {
+    inner: RefCell<FakeInner>,
+}
+
+impl FakeHost {
+    fn fail_create_at(&mut self, index: usize) {
+        self.inner.get_mut().fail_create_at = Some(index);
+    }
+
+    fn fail_prompt_at(&mut self, index: usize) {
+        self.inner.get_mut().fail_prompt_at = Some(index);
+    }
+
+    fn created(&self) -> Vec<SessionSpec> {
+        self.inner.borrow().created.clone()
+    }
+
+    fn models(&self) -> Vec<(SessionId, ModelRef)> {
+        self.inner.borrow().models.clone()
+    }
+
+    fn prompts(&self) -> Vec<(SessionId, String)> {
+        self.inner.borrow().prompts.clone()
+    }
+}
+
+fn session_state(spec: &SessionSpec) -> SessionState {
+    SessionState {
+        id: spec.id.as_str().to_owned(),
+        model: Some(spec.model.clone()),
+        cost: metatron_host_opencode::ReportedCost::Unavailable,
+        tokens: None,
+        outcome: None,
+        project_id: None,
+        directory: Some(spec.directory.clone()),
+        time: metatron_host_opencode::SessionClock::default(),
+    }
+}
+
+impl Host for FakeHost {
+    fn create_session(&self, spec: &SessionSpec) -> Result<SessionState, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let index = inner.created.len();
+        if inner.fail_create_at == Some(index) {
+            return Err(HostError::Status { status: 500 });
+        }
+        inner.created.push(spec.clone());
+        Ok(session_state(spec))
+    }
+
+    fn set_model(&self, session: &SessionId, model: &ModelRef) -> Result<(), HostError> {
+        self.inner
+            .borrow_mut()
+            .models
+            .push((session.clone(), model.clone()));
+        Ok(())
+    }
+
+    fn prompt(&self, session: &SessionId, prompt: &Prompt) -> Result<Admission, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let index = inner.prompts.len();
+        if inner.fail_prompt_at == Some(index) {
+            return Err(HostError::Timeout);
+        }
+        inner.prompts.push((session.clone(), prompt.text.clone()));
+        Ok(Admission {
+            id: format!("in_{index}"),
+            session_id: Some(session.to_string()),
+            seq: Some(index as u64),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_two_task_wave_reserves_both_and_creates_two_sessions() {
+    let source = plan_source(&[]);
+    let (_dir, mut runtime, plan) = run_fixture(&source);
+    let profile = profile(&source, None);
+    let host = FakeHost::default();
+
+    let report: WaveReport =
+        dispatch_wave(&mut runtime, &plan, &profile, &host, 0).expect("the wave dispatches");
+
+    assert_eq!(report.reserved.len(), 2);
+    let tasks: Vec<&str> = report
+        .reserved
+        .iter()
+        .map(|reserved| reserved.task.as_str())
+        .collect();
+    assert_eq!(tasks, ["a", "b"], "the wave keeps the ready order");
+    assert!(report.held.is_empty());
+
+    let created = host.created();
+    assert_eq!(created.len(), 2);
+    assert!(
+        host.models().is_empty(),
+        "the conductor must not switch a model"
+    );
+    let prompts = host.prompts();
+    assert_eq!(prompts.len(), 2);
+
+    for (index, reserved) in report.reserved.iter().enumerate() {
+        let expected = SessionId::derive(&[RUN_ID, reserved.task.as_str(), "1"]);
+        assert_eq!(reserved.session, expected);
+        assert_eq!(created[index].id, expected);
+        assert_eq!(created[index].directory, WORKTREE);
+        assert_eq!(created[index].model, ModelRef::new(BACKEND, "default"));
+        assert!(
+            created[index].permissions.is_empty(),
+            "this slice installs no permission rules of its own"
+        );
+        assert_eq!(prompts[index].0, expected);
+        assert_eq!(reserved.prompt_bytes, prompts[index].1.len());
+        assert!(reserved.prompt_bytes <= MAX_PROMPT_BYTES);
+    }
+
+    let text = &prompts[0].1;
+    for expected in [
+        "task: a",
+        "role: FORGE",
+        "implement the alpha slice",
+        "write only inside the declared write scopes",
+        "- src/alpha.rs",
+        "scope violation",
+        "- cargo test -p alpha",
+        "Do not claim a check you did not run",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in: {text}");
+    }
+
+    let snapshot = runtime.snapshot().expect("snapshot");
+    assert_eq!(snapshot.revision(), report.revision);
+    assert_eq!(snapshot.run().occupied_slots(), 2);
+    assert_eq!(snapshot.run().dispatches(), 2);
+}
+
+#[test]
+fn a_held_task_is_reported_and_never_reserved() {
+    let source = plan_source(&[]);
+    let (_dir, mut runtime, plan) = run_fixture(&source);
+    // A target of one holds the second ready task back for capacity.
+    let profile = profile(&source, Some(1));
+    let host = FakeHost::default();
+
+    let report =
+        dispatch_wave(&mut runtime, &plan, &profile, &host, 0).expect("the wave dispatches");
+
+    assert_eq!(report.reserved.len(), 1);
+    assert_eq!(report.reserved[0].task, "a");
+    assert_eq!(report.held.len(), 1);
+    assert_eq!(report.held[0].task(), "b");
+    assert_eq!(report.held[0].reason(), HoldReason::Capacity);
+    assert_eq!(host.prompts().len(), 1, "a held task is never prompted");
+
+    let snapshot = runtime.snapshot().expect("snapshot");
+    assert_eq!(snapshot.run().occupied_slots(), 1);
+    assert_eq!(snapshot.run().dispatches(), 1);
+}
+
+#[test]
+fn a_host_failure_after_a_reservation_keeps_it() {
+    let source = plan_source(&[]);
+    let (_dir, mut runtime, plan) = run_fixture(&source);
+    let profile = profile(&source, None);
+    let mut host = FakeHost::default();
+    host.fail_create_at(1);
+
+    let error = dispatch_wave(&mut runtime, &plan, &profile, &host, 0)
+        .expect_err("the second create fails");
+
+    assert_eq!(error.code(), "routing.dispatch.host");
+    assert_eq!(error.reserved().len(), 1);
+    assert_eq!(error.reserved()[0].task, "a");
+    match &error {
+        DispatchError::Host {
+            task,
+            session,
+            error,
+            reserved,
+        } => {
+            assert_eq!(task, "b");
+            assert_eq!(
+                session.as_ref(),
+                Some(&SessionId::derive(&[RUN_ID, "b", "1"]))
+            );
+            assert!(matches!(error, HostError::Status { status: 500 }));
+            assert_eq!(reserved.len(), 1);
+        }
+        other => panic!("expected a host error, got {other:?}"),
+    }
+
+    let snapshot = runtime.snapshot().expect("snapshot");
+    assert_eq!(
+        snapshot.run().occupied_slots(),
+        2,
+        "the reservation made before the host failure stays committed"
+    );
+    assert_eq!(snapshot.run().dispatches(), 2);
+}
+
+#[test]
+fn a_prompt_failure_also_keeps_the_reservation() {
+    let source = plan_source(&[]);
+    let (_dir, mut runtime, plan) = run_fixture(&source);
+    let profile = profile(&source, None);
+    let mut host = FakeHost::default();
+    host.fail_prompt_at(0);
+
+    let error =
+        dispatch_wave(&mut runtime, &plan, &profile, &host, 0).expect_err("the first prompt fails");
+
+    match &error {
+        DispatchError::Host {
+            task,
+            session,
+            error,
+            reserved,
+        } => {
+            assert_eq!(task, "a");
+            assert_eq!(
+                session.as_ref(),
+                Some(&SessionId::derive(&[RUN_ID, "a", "1"]))
+            );
+            assert!(matches!(error, HostError::Timeout));
+            assert!(reserved.is_empty(), "the failed task is not in the prefix");
+        }
+        other => panic!("expected a host error, got {other:?}"),
+    }
+    let snapshot = runtime.snapshot().expect("snapshot");
+    assert_eq!(snapshot.run().occupied_slots(), 1);
+}
+
+#[test]
+fn an_empty_ready_batch_dispatches_nothing_and_leaves_the_host_alone() {
+    // The plan declares a plan-level approval that is never attested, so
+    // `Run::ready` selects nothing.
+    let source = plan_source(&["start"]);
+    let (_dir, mut runtime, plan) = run_fixture(&source);
+    let profile = profile(&source, None);
+    let host = FakeHost::default();
+    let before = runtime.snapshot().expect("snapshot").revision();
+
+    let report = dispatch_wave(&mut runtime, &plan, &profile, &host, 0)
+        .expect("an empty wave is not an error");
+
+    assert!(report.reserved.is_empty());
+    assert!(report.held.is_empty());
+    assert_eq!(report.revision, before, "no write, no revision change");
+    assert!(host.created().is_empty());
+    assert!(host.prompts().is_empty());
+}
+
+#[test]
+fn the_same_fixture_produces_identical_prompt_bytes() {
+    let source = plan_source(&[]);
+
+    let (_first_dir, mut first_runtime, first_plan) = run_fixture(&source);
+    let first_profile = profile(&source, None);
+    let first_host = FakeHost::default();
+    let first = dispatch_wave(
+        &mut first_runtime,
+        &first_plan,
+        &first_profile,
+        &first_host,
+        0,
+    )
+    .expect("first wave");
+
+    let (_second_dir, mut second_runtime, second_plan) = run_fixture(&source);
+    let second_profile = profile(&source, None);
+    let second_host = FakeHost::default();
+    let second = dispatch_wave(
+        &mut second_runtime,
+        &second_plan,
+        &second_profile,
+        &second_host,
+        0,
+    )
+    .expect("second wave");
+
+    let texts = |host: &FakeHost| -> Vec<(SessionId, String)> { host.prompts() };
+    assert_eq!(texts(&first_host), texts(&second_host));
+    assert_eq!(
+        first
+            .reserved
+            .iter()
+            .map(|task: &ReservedTask| (task.task.clone(), task.session.clone(), task.prompt_bytes))
+            .collect::<Vec<_>>(),
+        second
+            .reserved
+            .iter()
+            .map(|task: &ReservedTask| (task.task.clone(), task.session.clone(), task.prompt_bytes))
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(first.revision, second.revision);
+}
+
+#[test]
+fn a_reserve_failure_keeps_the_earlier_commitments_and_reports_them() {
+    // Fill the checkpoint until exactly one reservation still fits. The fill is
+    // one run-level approval whose actor carries the bytes, so the boundary can
+    // be found by bisection without restating the capacity model here.
+    let source = plan_source(&["start"]);
+
+    let fits = |filler: usize| -> bool {
+        let Some((_dir, mut runtime, plan)) = filled_run(&source, filler) else {
+            return false;
+        };
+        let profile = profile(&source, None);
+        let host = FakeHost::default();
+        match dispatch_wave(&mut runtime, &plan, &profile, &host, 0) {
+            Ok(report) => !report.reserved.is_empty(),
+            Err(error) => !error.reserved().is_empty(),
+        }
+    };
+
+    let mut good = 0usize;
+    let mut bad = 1024 * 1024;
+    assert!(fits(good), "an empty run must fit one reservation");
+    assert!(
+        !fits(bad),
+        "a one-mebibyte actor cannot fit, so nothing can be reserved"
+    );
+    while bad - good > 1 {
+        let middle = good + (bad - good) / 2;
+        if fits(middle) {
+            good = middle;
+        } else {
+            bad = middle;
+        }
+    }
+
+    // Step back from the edge: one reservation costs several kilobytes, so a
+    // kilobyte of slack lets the first one commit and leaves the second one
+    // short.
+    let filler = good.saturating_sub(1024);
+    let (_dir, mut runtime, plan) = filled_run(&source, filler).expect("the fill fits");
+    let profile = profile(&source, None);
+    let host = FakeHost::default();
+
+    let error = dispatch_wave(&mut runtime, &plan, &profile, &host, 0)
+        .expect_err("the second reservation does not fit");
+
+    assert_eq!(error.code(), "routing.dispatch.reserve");
+    assert_eq!(error.reserved().len(), 1);
+    match &error {
+        DispatchError::Reserve {
+            task,
+            error,
+            reserved,
+        } => {
+            assert_eq!(task, "b");
+            assert!(
+                matches!(error, RuntimeError::Store(StoreError::TooLarge)),
+                "{error:?}"
+            );
+            assert_eq!(reserved.len(), 1);
+            assert_eq!(reserved[0].task, "a");
+        }
+        other => panic!("expected a reserve error, got {other:?}"),
+    }
+
+    let snapshot = runtime.snapshot().expect("snapshot");
+    assert_eq!(
+        snapshot.run().occupied_slots(),
+        1,
+        "the committed reservation survives the failed one"
+    );
+    assert_eq!(snapshot.run().dispatches(), 1);
+}
