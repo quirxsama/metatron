@@ -68,6 +68,7 @@ mod client;
 pub mod conductor;
 mod error;
 mod sse;
+pub mod telemetry;
 mod transport;
 mod types;
 mod wire;

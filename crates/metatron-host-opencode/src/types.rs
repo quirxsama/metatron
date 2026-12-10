@@ -493,6 +493,41 @@ mod tests {
     }
 
     #[test]
+    fn an_attempt_id_is_stable_across_reopens_and_separated_between_runs() {
+        let attempt = metatron_core::lifecycle::AttemptId {
+            run_id: "run-1".to_owned(),
+            task: "build".to_owned(),
+            number: 2,
+        };
+        // A reopen round-trips the attempt id through the checkpoint; the host
+        // session must be the same session the first process addressed.
+        let encoded = serde_json::to_string(&attempt).expect("encode");
+        let reopened: metatron_core::lifecycle::AttemptId =
+            serde_json::from_str(&encoded).expect("decode");
+        assert_eq!(
+            SessionId::for_attempt(&attempt),
+            SessionId::for_attempt(&reopened)
+        );
+
+        // Two runs never share a session, even for the same task and number.
+        for other in [
+            metatron_core::lifecycle::AttemptId {
+                run_id: "run-2".to_owned(),
+                ..attempt.clone()
+            },
+            metatron_core::lifecycle::AttemptId {
+                task: "review".to_owned(),
+                ..attempt.clone()
+            },
+        ] {
+            assert_ne!(
+                SessionId::for_attempt(&attempt),
+                SessionId::for_attempt(&other)
+            );
+        }
+    }
+
+    #[test]
     fn attempt_ids_derive_deterministically() {
         let attempt = metatron_core::lifecycle::AttemptId {
             run_id: "run-1".to_owned(),

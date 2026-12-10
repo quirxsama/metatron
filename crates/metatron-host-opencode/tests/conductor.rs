@@ -34,6 +34,7 @@ use metatron_host_opencode::{
     OperatorNeed, OperatorReason, Prompt, ReconcileOutcome, ReconcileReport, ReconciledAttempt,
     ReportedCost, ReservedTask, SessionClock, SessionId, SessionSpec, SessionState, SpawnRecord,
     WaveReport, dispatch_wave, reconcile,
+    telemetry::{Event as TelemetryEvent, TelemetryReader, TelemetryWriter, TokenSource},
 };
 use serde_json::json;
 
@@ -422,7 +423,7 @@ fn a_two_task_wave_reserves_both_and_creates_two_sessions() {
     let host = FakeHost::default();
 
     let report: WaveReport =
-        dispatch_wave(&mut runtime, &plan, &profile, &host, 0).expect("the wave dispatches");
+        dispatch_wave(&mut runtime, &plan, &profile, &host, 0, None).expect("the wave dispatches");
 
     assert_eq!(report.reserved.len(), 2);
     let tasks: Vec<&str> = report
@@ -486,7 +487,7 @@ fn a_held_task_is_reported_and_never_reserved() {
     let host = FakeHost::default();
 
     let report =
-        dispatch_wave(&mut runtime, &plan, &profile, &host, 0).expect("the wave dispatches");
+        dispatch_wave(&mut runtime, &plan, &profile, &host, 0, None).expect("the wave dispatches");
 
     assert_eq!(report.reserved.len(), 1);
     assert_eq!(report.reserved[0].task, "a");
@@ -508,7 +509,7 @@ fn a_host_failure_after_a_reservation_keeps_it() {
     let mut host = FakeHost::default();
     host.fail_create_at(1);
 
-    let error = dispatch_wave(&mut runtime, &plan, &profile, &host, 0)
+    let error = dispatch_wave(&mut runtime, &plan, &profile, &host, 0, None)
         .expect_err("the second create fails");
 
     assert_eq!(error.code(), "routing.dispatch.host");
@@ -561,8 +562,8 @@ fn a_prompt_failure_also_keeps_the_reservation() {
     let mut host = FakeHost::default();
     host.fail_prompt_at(0);
 
-    let error =
-        dispatch_wave(&mut runtime, &plan, &profile, &host, 0).expect_err("the first prompt fails");
+    let error = dispatch_wave(&mut runtime, &plan, &profile, &host, 0, None)
+        .expect_err("the first prompt fails");
 
     match &error {
         DispatchError::Host {
@@ -600,7 +601,7 @@ fn an_empty_ready_batch_dispatches_nothing_and_leaves_the_host_alone() {
     let host = FakeHost::default();
     let before = runtime.snapshot().expect("snapshot").revision();
 
-    let report = dispatch_wave(&mut runtime, &plan, &profile, &host, 0)
+    let report = dispatch_wave(&mut runtime, &plan, &profile, &host, 0, None)
         .expect("an empty wave is not an error");
 
     assert!(report.reserved.is_empty());
@@ -623,6 +624,7 @@ fn the_same_fixture_produces_identical_prompt_bytes() {
         &first_profile,
         &first_host,
         0,
+        None,
     )
     .expect("first wave");
 
@@ -635,6 +637,7 @@ fn the_same_fixture_produces_identical_prompt_bytes() {
         &second_profile,
         &second_host,
         0,
+        None,
     )
     .expect("second wave");
 
@@ -668,7 +671,7 @@ fn a_reserve_failure_keeps_the_earlier_commitments_and_reports_them() {
         };
         let profile = profile(&source, None);
         let host = FakeHost::default();
-        match dispatch_wave(&mut runtime, &plan, &profile, &host, 0) {
+        match dispatch_wave(&mut runtime, &plan, &profile, &host, 0, None) {
             Ok(report) => !report.reserved.is_empty(),
             Err(error) => !error.reserved().is_empty(),
         }
@@ -698,7 +701,7 @@ fn a_reserve_failure_keeps_the_earlier_commitments_and_reports_them() {
     let profile = profile(&source, None);
     let host = FakeHost::default();
 
-    let error = dispatch_wave(&mut runtime, &plan, &profile, &host, 0)
+    let error = dispatch_wave(&mut runtime, &plan, &profile, &host, 0, None)
         .expect_err("the second reservation does not fit");
 
     assert_eq!(error.code(), "routing.dispatch.reserve");
@@ -828,7 +831,7 @@ fn a_crash_after_reserve_before_create_reconciles_to_an_operator_need() {
 
     let mut host = FakeHost::default();
     host.view(&session, View::Idle);
-    let report = reconcile(&mut runtime, &host).expect("reconcile runs");
+    let report = reconcile(&mut runtime, &host, None).expect("reconcile runs");
 
     assert!(report.reconciled.is_empty());
     assert_eq!(
@@ -873,7 +876,7 @@ fn a_crash_after_create_before_prompt_resumes_the_live_session() {
     // The host proves the session exists; the journal never marked the spawn
     // ambiguous because the crash came before any prompt was admitted.
     host.view(&session, View::Live);
-    let report = reconcile(&mut runtime, &host).expect("reconcile runs");
+    let report = reconcile(&mut runtime, &host, None).expect("reconcile runs");
 
     assert_eq!(
         report.reconciled,
@@ -920,7 +923,7 @@ fn a_crash_after_prompt_settles_the_observed_terminal_outcome() {
 
     let mut runtime = reopen(&dir, runtime);
     host.view(&session, View::Terminal(ExecutionOutcome::Succeeded));
-    let report = reconcile(&mut runtime, &host).expect("reconcile runs");
+    let report = reconcile(&mut runtime, &host, None).expect("reconcile runs");
 
     assert_eq!(
         report.reconciled,
@@ -962,8 +965,8 @@ fn an_ambiguous_prompt_is_resumed_instead_of_retried() {
     let mut host = FakeHost::default();
     host.fail_prompt_at(0);
 
-    let error =
-        dispatch_wave(&mut runtime, &plan, &profile, &host, 0).expect_err("the first prompt fails");
+    let error = dispatch_wave(&mut runtime, &plan, &profile, &host, 0, None)
+        .expect_err("the first prompt fails");
     match &error {
         DispatchError::Host {
             task, ambiguity, ..
@@ -990,7 +993,7 @@ fn an_ambiguous_prompt_is_resumed_instead_of_retried() {
     assert_eq!(before.run().dispatches(), 1);
 
     // The ambiguous spawn blocks the next wave before the host is consulted.
-    let blocked = dispatch_wave(&mut runtime, &plan, &profile, &host, 0)
+    let blocked = dispatch_wave(&mut runtime, &plan, &profile, &host, 0, None)
         .expect("an empty wave is not an error");
     assert!(blocked.is_empty());
     assert_eq!(host.created().len(), 1, "no session is created again");
@@ -1001,7 +1004,7 @@ fn an_ambiguous_prompt_is_resumed_instead_of_retried() {
     );
 
     host.view(&session, View::Live);
-    let report = reconcile(&mut runtime, &host).expect("reconcile runs");
+    let report = reconcile(&mut runtime, &host, None).expect("reconcile runs");
     assert_eq!(
         report.reconciled,
         vec![ReconciledAttempt {
@@ -1024,7 +1027,7 @@ fn an_ambiguous_prompt_is_resumed_instead_of_retried() {
     assert_eq!(host.prompts().len(), 0);
 
     // A second pass finds no candidate and rewrites nothing.
-    let again = reconcile(&mut runtime, &host).expect("reconcile runs");
+    let again = reconcile(&mut runtime, &host, None).expect("reconcile runs");
     assert!(again.reconciled.is_empty());
     assert_eq!(again.revision, report.revision);
 }
@@ -1042,7 +1045,7 @@ fn an_unreachable_host_writes_nothing_and_reports_the_need() {
     host.fail_state_at(0);
 
     let before = summarize(&runtime);
-    let report = reconcile(&mut runtime, &host).expect("reconcile runs");
+    let report = reconcile(&mut runtime, &host, None).expect("reconcile runs");
     let after = summarize(&runtime);
 
     assert_eq!(before, after, "an unreachable host changes nothing");
@@ -1059,7 +1062,7 @@ fn an_unreachable_host_writes_nothing_and_reports_the_need() {
     // A host that stays unreachable is classified the same way, forever: this
     // need is durable, not a one-shot failure.
     host.unreachable();
-    let again = reconcile(&mut runtime, &host).expect("reconcile runs");
+    let again = reconcile(&mut runtime, &host, None).expect("reconcile runs");
     assert_eq!(again, report);
     assert_eq!(summarize(&runtime), before, "still nothing written");
 }
@@ -1077,8 +1080,8 @@ fn reconciling_the_same_journal_twice_reaches_the_same_classification() {
     host.view(&session, View::Idle);
 
     let before = summarize(&runtime);
-    let first: ReconcileReport = reconcile(&mut runtime, &host).expect("first reconcile");
-    let second: ReconcileReport = reconcile(&mut runtime, &host).expect("second reconcile");
+    let first: ReconcileReport = reconcile(&mut runtime, &host, None).expect("first reconcile");
+    let second: ReconcileReport = reconcile(&mut runtime, &host, None).expect("second reconcile");
     let after = summarize(&runtime);
 
     assert_eq!(first, second, "the same journal yields the same report");
@@ -1088,5 +1091,210 @@ fn reconciling_the_same_journal_twice_reaches_the_same_classification() {
         host.state_calls().len(),
         2,
         "each pass consults the host once"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Telemetry sidecar
+// ---------------------------------------------------------------------------
+
+#[test]
+fn telemetry_never_changes_the_wave_or_the_checkpoint() {
+    let source = plan_source(&[]);
+
+    let (plain_dir, mut plain_runtime, plain_plan) = run_fixture(&source);
+    let plain_profile = profile(&source, None);
+    let plain_host = FakeHost::default();
+    let plain = dispatch_wave(
+        &mut plain_runtime,
+        &plain_plan,
+        &plain_profile,
+        &plain_host,
+        0,
+        None,
+    )
+    .expect("the untraced wave dispatches");
+
+    let (traced_dir, mut traced_runtime, traced_plan) = run_fixture(&source);
+    let traced_profile = profile(&source, None);
+    let traced_host = FakeHost::default();
+    let mut writer = TelemetryWriter::open(traced_dir.path()).expect("open telemetry");
+    let traced = dispatch_wave(
+        &mut traced_runtime,
+        &traced_plan,
+        &traced_profile,
+        &traced_host,
+        0,
+        Some(&mut writer),
+    )
+    .expect("the traced wave dispatches");
+
+    assert_eq!(plain, traced, "every field of the report is unchanged");
+    assert_eq!(
+        fs::read(plain_dir.path().join("checkpoint.json")).expect("plain checkpoint"),
+        fs::read(traced_dir.path().join("checkpoint.json")).expect("traced checkpoint"),
+        "the ledger is byte-identical with and without telemetry"
+    );
+    assert!(writer.health().degraded.is_none());
+    assert!(writer.health().observations_written > 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_broken_telemetry_path_leaves_the_wave_and_the_checkpoint_intact() {
+    let source = plan_source(&[]);
+    let (_plain_dir, mut plain_runtime, plain_plan) = run_fixture(&source);
+    let plain_profile = profile(&source, None);
+    let plain_host = FakeHost::default();
+    let plain = dispatch_wave(
+        &mut plain_runtime,
+        &plain_plan,
+        &plain_profile,
+        &plain_host,
+        0,
+        None,
+    )
+    .expect("the untraced wave dispatches");
+
+    let (_broken_dir, mut broken_runtime, broken_plan) = run_fixture(&source);
+    let broken_profile = profile(&source, None);
+    let broken_host = FakeHost::default();
+    // `/dev/full` accepts the open and fails every write with ENOSPC.
+    let mut writer = TelemetryWriter::open_file("/dev/full").expect("open /dev/full");
+    let broken = dispatch_wave(
+        &mut broken_runtime,
+        &broken_plan,
+        &broken_profile,
+        &broken_host,
+        0,
+        Some(&mut writer),
+    )
+    .expect("a telemetry failure cannot fail the wave");
+
+    assert_eq!(plain, broken);
+    assert!(writer.health().failed_writes > 0);
+    assert!(writer.health().degraded.is_some());
+    let snapshot = broken_runtime.snapshot().expect("snapshot");
+    assert_eq!(
+        snapshot.run().dispatches(),
+        2,
+        "the ledger committed both reservations"
+    );
+}
+
+#[test]
+fn a_wave_writes_the_expected_observations() {
+    let source = plan_source(&[]);
+    let (dir, mut runtime, plan) = run_fixture(&source);
+    let profile = profile(&source, None);
+    let host = FakeHost::default();
+    let mut writer = TelemetryWriter::open(dir.path()).expect("open telemetry");
+    dispatch_wave(&mut runtime, &plan, &profile, &host, 0, Some(&mut writer))
+        .expect("the wave dispatches");
+    let report = TelemetryReader::read(writer.path()).expect("read telemetry");
+    assert!(report.is_clean(), "{:?}", report.faults);
+
+    let kinds: Vec<&str> = report
+        .observations
+        .iter()
+        .map(|observation| observation.event.kind())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "dispatch_wave_started",
+            "spawn_requested",
+            "spawn_confirmed",
+            "prompt_requested",
+            "prompt_accepted",
+            "spawn_requested",
+            "spawn_confirmed",
+            "prompt_requested",
+            "prompt_accepted",
+            "conductor_usage",
+            "dispatch_wave_finished",
+        ]
+    );
+    for observation in &report.observations {
+        assert_eq!(
+            observation.role,
+            metatron_host_opencode::telemetry::Role::Conductor
+        );
+        assert_eq!(observation.run_id, RUN_ID);
+        assert!(
+            observation.attempt_id.is_some()
+                || observation.event.kind().contains("wave")
+                || observation.event.kind() == "conductor_usage"
+        );
+    }
+
+    assert!(matches!(
+        &report.observations[2].event,
+        TelemetryEvent::SpawnConfirmed { .. }
+    ));
+
+    let TelemetryEvent::ConductorUsage { usage } = &report.observations[9].event else {
+        panic!("expected conductor usage");
+    };
+    assert_eq!(usage.tokens, None, "the conductor owns no host session");
+    assert_eq!(usage.token_source, TokenSource::Unknown);
+    assert_eq!(
+        usage.unknown,
+        Some(metatron_host_opencode::telemetry::UnknownReason::ConductorNotHosted)
+    );
+
+    let TelemetryEvent::DispatchWaveFinished {
+        outcome,
+        reserved,
+        held,
+    } = &report.observations[10].event
+    else {
+        panic!("expected a finished wave");
+    };
+    assert_eq!(*outcome, metatron_host_opencode::telemetry::PassOutcome::Ok);
+    assert_eq!(*reserved, Some(2));
+    assert_eq!(*held, Some(0));
+}
+
+#[test]
+fn reconcile_writes_the_observed_session_state() {
+    let source = plan_source(&[]);
+    let (dir, mut runtime, _plan) = run_fixture(&source);
+    let revision = runtime.snapshot().expect("snapshot").revision();
+    let reserved = runtime.reserve(revision, "a").expect("reserve commits");
+    let attempt = reserved.value.attempt.clone();
+    let session = SessionId::for_attempt(&attempt);
+
+    let mut host = FakeHost::default();
+    host.create_session(&spec_for(&session, "a"))
+        .expect("the host creates the session");
+    host.prompt(&session, &Prompt::text("work"))
+        .expect("the host admits the prompt");
+
+    let mut runtime = reopen(&dir, runtime);
+    host.view(&session, View::Terminal(ExecutionOutcome::Succeeded));
+
+    let mut writer = TelemetryWriter::open(dir.path()).expect("open telemetry");
+    let report = reconcile(&mut runtime, &host, Some(&mut writer)).expect("reconcile runs");
+    assert_eq!(report.reconciled.len(), 1);
+
+    let telemetry = TelemetryReader::read(writer.path()).expect("read telemetry");
+    assert!(telemetry.is_clean(), "{:?}", telemetry.faults);
+    let kinds: Vec<&str> = telemetry
+        .observations
+        .iter()
+        .map(|observation| observation.event.kind())
+        .collect();
+    assert_eq!(kinds, ["session_observed", "reconcile_finished"]);
+    let TelemetryEvent::SessionObserved { state } = &telemetry.observations[0].event else {
+        panic!("expected a session observation");
+    };
+    assert_eq!(
+        state,
+        &metatron_host_opencode::telemetry::ObservedState::Terminal
+    );
+    assert_eq!(
+        telemetry.observations[0].attempt_id.as_ref(),
+        Some(&attempt)
     );
 }

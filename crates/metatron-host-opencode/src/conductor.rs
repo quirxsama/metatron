@@ -147,6 +147,16 @@
 //!     the binding is recoverable from the attempt id—and reports
 //!     [`OperatorReason::AmbiguityUnrecorded`] so the gap is visible instead of
 //!     silent.
+//! 14. **Telemetry.** Both entry points take an optional
+//!     [`TelemetryWriter`]. When it is present they append raw observations to
+//!     `telemetry.jsonl` beside the checkpoint: wave boundaries, spawn and prompt
+//!     requests with the duration measured around each call, the observed session
+//!     state, and one conductor-usage record per pass. The writer returns
+//!     nothing on failure, so a broken telemetry path cannot change a report, a
+//!     reservation or the checkpoint; a test compares the checkpoint bytes with
+//!     and without telemetry and with a writer whose writes all fail. No leader
+//!     decision reads the sidecar, and the conductor never claims a model or
+//!     provider it does not have: conductor usage is recorded as unknown.
 //!
 //! # Failure handling
 //!
@@ -183,7 +193,7 @@
 //! reads. The prompt is bounded by [`MAX_PROMPT_BYTES`], and the wave size is
 //! bounded by the plan's `max_parallel`.
 
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, time::Instant};
 
 use metatron_core::{
     lifecycle::{AttemptId, EventKind, Run, TaskState, TrustedAction, WorkerExit, WorkerIdentity},
@@ -198,6 +208,10 @@ use metatron_core::{
 use crate::{
     client::OpenCodeHost,
     error::HostError,
+    telemetry::{
+        Event as TelemetryEvent, ObservationDraft, PassOutcome, Role as TelemetryRole,
+        TelemetryWriter,
+    },
     types::{Admission, ExecutionOutcome, ModelRef, Prompt, SessionId, SessionSpec, SessionState},
 };
 
@@ -578,8 +592,10 @@ impl std::error::Error for DispatchError {
 ///
 /// See the module documentation for the loop, the caller contract, every
 /// derived value and the failure semantics. The function is deterministic for a
-/// given run state, plan, profile and `reserve`: it reads no clock, performs no
-/// retry and derives every string from its inputs.
+/// given run state, plan, profile and `reserve`: its decisions read no clock,
+/// performs no retry and derives every string from its inputs. The optional
+/// telemetry writer stamps wall-clock and monotonic time into the sidecar only;
+/// nothing it records feeds back into admission, prompting or the ledger.
 ///
 /// # Errors
 ///
@@ -593,10 +609,64 @@ pub fn dispatch_wave(
     profile: &ResolvedProfile,
     host: &dyn Host,
     reserve: usize,
+    telemetry: Option<&mut TelemetryWriter>,
+) -> Result<WaveReport, DispatchError> {
+    let mut telemetry = telemetry;
+    let result = dispatch_wave_inner(
+        runtime,
+        plan,
+        profile,
+        host,
+        reserve,
+        telemetry.as_deref_mut(),
+    );
+    let run_id = match &telemetry {
+        // A snapshot that fails here cannot change the wave result: the event is
+        // skipped, and the caller still sees the same report or error.
+        Some(_) => runtime
+            .snapshot()
+            .ok()
+            .map(|snapshot| snapshot.run().context().run_id.clone()),
+        None => None,
+    };
+    if let (Some(writer), Some(run_id)) = (telemetry, run_id) {
+        let (outcome, reserved, held) = match &result {
+            Ok(report) => (
+                PassOutcome::Ok,
+                Some(report.reserved.len()),
+                Some(report.held.len()),
+            ),
+            Err(_) => (PassOutcome::Failed, None, None),
+        };
+        writer.record(ObservationDraft::new(
+            run_id.clone(),
+            TelemetryRole::Conductor,
+            conductor_usage(),
+        ));
+        writer.record(ObservationDraft::new(
+            run_id,
+            TelemetryRole::Conductor,
+            TelemetryEvent::DispatchWaveFinished {
+                outcome,
+                reserved,
+                held,
+            },
+        ));
+    }
+    result
+}
+
+fn dispatch_wave_inner(
+    runtime: &mut Runtime,
+    plan: &ValidatedPlan,
+    profile: &ResolvedProfile,
+    host: &dyn Host,
+    reserve: usize,
+    telemetry: Option<&mut TelemetryWriter>,
 ) -> Result<WaveReport, DispatchError> {
     // Everything the admission decision needs, read from one snapshot and
     // released before the first write.
-    let (wave, revision, worktree, backend) = {
+    let (wave, revision, worktree, backend, run_id) = {
         let snapshot = runtime
             .snapshot()
             .map_err(|error| DispatchError::Snapshot { error })?;
@@ -629,11 +699,21 @@ pub fn dispatch_wave(
             snapshot.revision(),
             run.context().worktree.clone(),
             run.context().backend.clone(),
+            run.context().run_id.clone(),
         )
     };
 
     let mut revision = revision;
     let mut reserved = Vec::with_capacity(wave.admitted().len());
+    let mut telemetry = telemetry;
+
+    emit(
+        &mut telemetry,
+        &run_id,
+        TelemetryEvent::DispatchWaveStarted {
+            admitted: wave.admitted().len(),
+        },
+    );
 
     for task_id in wave.admitted() {
         // `swarm::admit` walks the ready list it was given and ignores ids it
@@ -662,7 +742,24 @@ pub fn dispatch_wave(
         let session = SessionId::for_attempt(&committed.value.attempt);
         let attempt = committed.value.attempt.clone();
         let spec = session_spec(&session, &worktree, &backend, task_id);
+
+        emit_attempt(
+            &mut telemetry,
+            &attempt,
+            TelemetryEvent::SpawnRequested {
+                session: session.to_string(),
+            },
+        );
+        let started = Instant::now();
         if let Err(error) = host.create_session(&spec) {
+            emit_attempt(
+                &mut telemetry,
+                &attempt,
+                TelemetryEvent::SpawnAmbiguous {
+                    session: session.to_string(),
+                    elapsed_ns: elapsed(started),
+                },
+            );
             let ambiguity = record_spawn_ambiguity(runtime, revision, &attempt);
             return Err(DispatchError::Host {
                 task: task_id.clone(),
@@ -672,9 +769,33 @@ pub fn dispatch_wave(
                 reserved,
             });
         }
+        emit_attempt(
+            &mut telemetry,
+            &attempt,
+            TelemetryEvent::SpawnConfirmed {
+                session: session.to_string(),
+                elapsed_ns: elapsed(started),
+            },
+        );
 
         let prompt = Prompt::text(text);
+        emit_attempt(
+            &mut telemetry,
+            &attempt,
+            TelemetryEvent::PromptRequested {
+                session: session.to_string(),
+            },
+        );
+        let started = Instant::now();
         if let Err(error) = host.prompt(&session, &prompt) {
+            emit_attempt(
+                &mut telemetry,
+                &attempt,
+                TelemetryEvent::PromptAmbiguous {
+                    session: session.to_string(),
+                    elapsed_ns: elapsed(started),
+                },
+            );
             let ambiguity = record_spawn_ambiguity(runtime, revision, &attempt);
             return Err(DispatchError::Host {
                 task: task_id.clone(),
@@ -684,6 +805,14 @@ pub fn dispatch_wave(
                 reserved,
             });
         }
+        emit_attempt(
+            &mut telemetry,
+            &attempt,
+            TelemetryEvent::PromptAccepted {
+                session: session.to_string(),
+                elapsed_ns: elapsed(started),
+            },
+        );
 
         reserved.push(ReservedTask {
             task: task_id.clone(),
@@ -697,6 +826,46 @@ pub fn dispatch_wave(
         held: wave.held().to_vec(),
         revision,
     })
+}
+
+/// A conductor observation that is not attempt-scoped.
+fn emit(telemetry: &mut Option<&mut TelemetryWriter>, run_id: &str, event: TelemetryEvent) {
+    let Some(writer) = telemetry.as_deref_mut() else {
+        return;
+    };
+    writer.record(ObservationDraft::new(
+        run_id,
+        TelemetryRole::Conductor,
+        event,
+    ));
+}
+
+/// A conductor observation about one attempt.
+fn emit_attempt(
+    telemetry: &mut Option<&mut TelemetryWriter>,
+    attempt: &AttemptId,
+    event: TelemetryEvent,
+) {
+    let Some(writer) = telemetry.as_deref_mut() else {
+        return;
+    };
+    writer.record(
+        ObservationDraft::new(attempt.run_id.clone(), TelemetryRole::Conductor, event)
+            .with_attempt(attempt.clone()),
+    );
+}
+
+/// The conductor has no host session, so its own usage is not observable.
+fn conductor_usage() -> TelemetryEvent {
+    TelemetryEvent::ConductorUsage {
+        usage: crate::telemetry::UsageObservation::unknown(
+            crate::telemetry::UnknownReason::ConductorNotHosted,
+        ),
+    }
+}
+
+fn elapsed(started: Instant) -> u64 {
+    started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
 }
 
 /// Record that a host call failed without proving the host did nothing.
@@ -817,7 +986,45 @@ fn exit_for(outcome: &ExecutionOutcome) -> WorkerExit {
 pub fn reconcile<H: Host + ?Sized>(
     runtime: &mut Runtime,
     host: &H,
+    telemetry: Option<&mut TelemetryWriter>,
 ) -> Result<ReconcileReport, DispatchError> {
+    let mut telemetry = telemetry;
+    let result = reconcile_inner(runtime, host, telemetry.as_deref_mut());
+    let run_id = match &telemetry {
+        Some(_) => runtime
+            .snapshot()
+            .ok()
+            .map(|snapshot| snapshot.run().context().run_id.clone()),
+        None => None,
+    };
+    if let (Some(writer), Some(run_id)) = (telemetry, run_id) {
+        let (outcome, reconciled, needs) = match &result {
+            Ok(report) => (
+                PassOutcome::Ok,
+                Some(report.reconciled.len()),
+                Some(report.needs_operator.len()),
+            ),
+            Err(_) => (PassOutcome::Failed, None, None),
+        };
+        writer.record(ObservationDraft::new(
+            run_id,
+            TelemetryRole::Conductor,
+            TelemetryEvent::ReconcileFinished {
+                outcome,
+                reconciled,
+                needs,
+            },
+        ));
+    }
+    result
+}
+
+fn reconcile_inner<H: Host + ?Sized>(
+    runtime: &mut Runtime,
+    host: &H,
+    telemetry: Option<&mut TelemetryWriter>,
+) -> Result<ReconcileReport, DispatchError> {
+    let mut telemetry = telemetry;
     let (candidates, mut revision, backend) = {
         let snapshot = runtime
             .snapshot()
@@ -852,6 +1059,20 @@ pub fn reconcile<H: Host + ?Sized>(
                 continue;
             }
         };
+
+        emit_attempt(
+            &mut telemetry,
+            &attempt,
+            TelemetryEvent::SessionObserved {
+                state: if state.terminal_outcome().is_some() {
+                    crate::telemetry::ObservedState::Terminal
+                } else if state.is_idle() {
+                    crate::telemetry::ObservedState::Undecidable
+                } else {
+                    crate::telemetry::ObservedState::Live
+                },
+            },
+        );
 
         let worker = WorkerIdentity {
             handle: state.id.clone(),
