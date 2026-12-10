@@ -15,6 +15,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
     process::ExitCode,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use metatron_core::{
@@ -24,6 +25,7 @@ use metatron_core::{
         capability::{self, HostSnapshot},
         compile::{self, CompileError, OverridesDocument, RefusalClass},
         preset::{self, Preset},
+        preview::{self, PolicyArtifact, PreviewError},
     },
     runtime::{Runtime, RuntimeError},
     store::{CheckpointStore, StoreError},
@@ -39,9 +41,11 @@ struct Error(&'static str, &'static str);
 
 const USAGE: Error = Error(
     "usage",
-    "Use validate PLAN [--emit-v2|--governance], init PLAN, status, or \
+    "Use validate PLAN [--emit-v2|--governance], init PLAN, status, \
      routing compile --preset PRESET --plan PLAN [--snapshot FILE] [--overrides FILE] \
-     [--out FILE] [--check]. \
+     [--out FILE] [--check], routing preview --policy POLICY --plan PLAN, or \
+     routing status --run-dir DIR --source SOURCE --baseline FULL_OID --repo ASSIGNED \
+     --run-id ID. \
      Init and status require --source SOURCE --baseline FULL_OID \
      --repo ASSIGNED --state PRIVATE_DIR --run-id ID.",
 );
@@ -205,6 +209,8 @@ fn execute(mut args: impl Iterator<Item = OsString>) -> Result<Response, Failure
 fn routing(mut args: impl Iterator<Item = OsString>) -> Result<Response, Failure> {
     match args.next().as_deref().and_then(|arg| arg.to_str()) {
         Some("compile") => routing_compile(args),
+        Some("preview") => routing_preview(args),
+        Some("status") => routing_status(args),
         _ => Err(USAGE.into()),
     }
 }
@@ -323,6 +329,189 @@ fn compile_failure(error: CompileError) -> Failure {
     RoutingFailure::refusal(error.class(), error.code(), error.message(), error.task())
 }
 
+/// `routing preview` and `routing status` share one read-time refusal code:
+/// neither can report an expiry without a wall clock, and neither invents one.
+const CLOCK_UNAVAILABLE: &str = "routing.clock.unavailable";
+/// The run directory carries more than one archived policy.
+const POLICY_AMBIGUOUS: &str = "routing.status.policy_ambiguous";
+/// The run directory's `routing/` archive could not be enumerated.
+const ARCHIVE_UNREADABLE: &str = "routing.status.archive_unreadable";
+
+/// `metatron routing preview --policy POLICY --plan PLAN` (§3.4, §3.5, §3.9).
+///
+/// Reads one compiled artifact and one plan, verifies the plan binding and the
+/// artifact's own digest, and reports the frozen chain per task. Nothing is
+/// activated, recompiled or written.
+fn routing_preview(mut args: impl Iterator<Item = OsString>) -> Result<Response, Failure> {
+    let (mut policy_path, mut plan_path) = (None, None);
+    while let Some(flag) = args.next() {
+        match flag.to_str() {
+            Some("--policy") => assign(&mut policy_path, args.next())?,
+            Some("--plan") => assign(&mut plan_path, args.next())?,
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let policy_path = policy_path.ok_or(USAGE)?;
+    let plan_path = plan_path.ok_or(USAGE)?;
+
+    let source = read_artifact(&policy_path)?;
+    let artifact = PolicyArtifact::parse(&source).map_err(preview_failure)?;
+    // A plan refusal stays exit 2 inside `routing preview`, exactly as it does
+    // inside `routing compile`.
+    let plan = load_plan(&plan_path).map_err(|Error(code, message)| {
+        RoutingFailure::refusal(RefusalClass::InvalidInput, code, message, None)
+    })?;
+    let report = artifact
+        .preview(&plan, now_unix_s()?)
+        .map_err(preview_failure)?;
+
+    let decisions: Vec<Value> = report
+        .decisions()
+        .iter()
+        .map(|decision| {
+            json!({
+                "task": decision.task(),
+                "intent": decision.intent().as_str(),
+                "ref": {
+                    "provider": decision.provider(),
+                    "model": decision.model(),
+                },
+                "reason": decision.reason(),
+            })
+        })
+        .collect();
+    Ok(Response::Json(json!({
+        "policy_digest": report.policy_digest(),
+        "plan_digest": report.plan_digest(),
+        "valid_until_unix_s": report.valid_until_unix_s(),
+        "expired": report.expired(),
+        "decisions": decisions,
+    })))
+}
+
+/// `metatron routing status --run-dir DIR ...`.
+///
+/// Reuses the existing checkpoint binding: the private run directory holds
+/// `checkpoint.json`, and the run identity the journal was created with is the
+/// same five-part binding `status` uses, so `--run-dir` replaces `--state` and
+/// the other four flags are unchanged. The checkpoint is opened read-only
+/// through [`Runtime`]; the archived policy is read from
+/// `<run-dir>/routing/` (§6.4). Nothing is activated, written or launched.
+fn routing_status(args: impl Iterator<Item = OsString>) -> Result<Response, Failure> {
+    let binding = Binding::parse_run_dir(args)?;
+    let (store, state, context, format) = binding.bound()?;
+    require_native_checkpoint(&state)?;
+    let snapshot = Runtime::open(store, context, format)
+        .snapshot()
+        .map_err(|_| CHECKPOINT)?;
+    let run = snapshot.run();
+    let policy = archived_policy(Path::new(&state).join("routing"), now_unix_s()?)?;
+    Ok(Response::Json(json!({
+        "run_id": run.context().run_id,
+        "state": run.run_state(),
+        "revision": snapshot.revision(),
+        "ready": run.ready(),
+        "policy": policy,
+    })))
+}
+
+/// The unique archived policy under `<run-dir>/routing/`, or `null`.
+///
+/// §6.4 content-addresses a policy artifact as `policy-<digest>.json`. A run
+/// without one has no routing policy to report, which is reported as `null`
+/// rather than guessed. Two are ambiguous in this slice because no activation
+/// event exists that could name the authoritative digest, so status refuses to
+/// choose. `preset-*`, `snapshot-*`, `overrides-*` and the Pro artifacts in the
+/// same directory are not policies and are ignored.
+fn archived_policy(dir: PathBuf, now_unix_s: u64) -> Result<Value, Failure> {
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Value::Null),
+        Err(_) => return Err(unreadable_archive()),
+    };
+    let mut candidates = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| unreadable_archive())?;
+        if entry.file_name().to_str().is_some_and(is_policy_artifact) {
+            candidates.push(entry.path());
+        }
+    }
+    candidates.sort();
+    match candidates.as_slice() {
+        [] => Ok(Value::Null),
+        [policy] => {
+            let source = read_bounded(policy, preview::MAX_ARTIFACT_BYTES)
+                .map_err(|_| artifact_unreadable())?;
+            let artifact = PolicyArtifact::parse(&source).map_err(preview_failure)?;
+            Ok(json!({
+                "policy_digest": artifact.policy_digest(),
+                "valid_until_unix_s": artifact.valid_until_unix_s(),
+                "expired": artifact.is_expired(now_unix_s),
+            }))
+        }
+        _ => Err(status_refusal(
+            POLICY_AMBIGUOUS,
+            format!(
+                "the run directory carries {} archived policies; status does not choose \
+                 between them",
+                candidates.len()
+            ),
+        )),
+    }
+}
+
+/// §6.4's archived policy name: `policy-<64 lowercase hex>.json`.
+fn is_policy_artifact(name: &str) -> bool {
+    name.strip_prefix("policy-")
+        .and_then(|rest| rest.strip_suffix(".json"))
+        .is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
+fn read_artifact(path: &Path) -> Result<String, Failure> {
+    read_bounded(path, preview::MAX_ARTIFACT_BYTES).map_err(|_| artifact_unreadable())
+}
+
+fn artifact_unreadable() -> Failure {
+    status_refusal(
+        preview::CODE_INVALID,
+        "the execution policy is not a readable bounded regular file",
+    )
+}
+
+fn unreadable_archive() -> Failure {
+    status_refusal(
+        ARCHIVE_UNREADABLE,
+        "the run directory's routing archive could not be read",
+    )
+}
+
+fn status_refusal(code: &'static str, message: impl Into<String>) -> Failure {
+    RoutingFailure::refusal(RefusalClass::for_code(code), code, message, None)
+}
+
+fn preview_failure(error: PreviewError) -> Failure {
+    RoutingFailure::refusal(error.class(), error.code(), error.message(), None)
+}
+
+/// The wall clock a report is compared against (§3.4 reads no clock at compile;
+/// preview and status are read-only projections and must).
+fn now_unix_s() -> Result<u64, Failure> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .map_err(|_| {
+            status_refusal(
+                CLOCK_UNAVAILABLE,
+                "the system clock is before the Unix epoch, so no read time exists",
+            )
+        })
+}
+
 fn assign(slot: &mut Option<PathBuf>, arg: Option<OsString>) -> Result<(), Failure> {
     if slot.is_some() {
         return Err(USAGE.into());
@@ -391,7 +580,19 @@ struct Binding {
 }
 
 impl Binding {
-    fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Self, Error> {
+    fn parse(args: impl Iterator<Item = OsString>) -> Result<Self, Error> {
+        Self::parse_with(args, "--state")
+    }
+
+    /// `routing status` names the same private directory `--run-dir` (§6.4).
+    fn parse_run_dir(args: impl Iterator<Item = OsString>) -> Result<Self, Error> {
+        Self::parse_with(args, "--run-dir")
+    }
+
+    fn parse_with(
+        mut args: impl Iterator<Item = OsString>,
+        directory_flag: &str,
+    ) -> Result<Self, Error> {
         let (mut source, mut repo, mut baseline, mut state, mut run_id) =
             (None, None, None, None, None);
         while let Some(flag) = args.next() {
@@ -399,7 +600,7 @@ impl Binding {
                 Some("--source") => &mut source,
                 Some("--repo") => &mut repo,
                 Some("--baseline") => &mut baseline,
-                Some("--state") => &mut state,
+                Some(flag) if flag == directory_flag => &mut state,
                 Some("--run-id") => &mut run_id,
                 _ => return Err(USAGE),
             };
@@ -417,7 +618,12 @@ impl Binding {
         })
     }
 
-    fn run(self, plan: Option<ValidatedPlan>) -> Result<Value, Error> {
+    /// Revalidates the checkout and binds the private state directory.
+    ///
+    /// The run context and object format come from the same binding `init`
+    /// created the checkpoint with, so a replayed read cannot be re-bound to a
+    /// different actor. Nothing here writes.
+    fn bound(&self) -> Result<(CheckpointStore, String, RunContext, ObjectFormat), Error> {
         let source = self.source.canonicalize().map_err(|_| GIT_BINDING)?;
         let repo = self.repo.canonicalize().map_err(|_| GIT_BINDING)?;
         let tree = Worktree::bind(&source, &repo, &self.baseline).map_err(|error| match error {
@@ -426,11 +632,15 @@ impl Binding {
         })?;
         let (store, state) = private_store(&self.state, &tree)?;
         let context = RunContext {
-            run_id: self.run_id,
+            run_id: self.run_id.clone(),
             backend: format!("git-observer-v1:{}", tree.binding_id()),
             worktree: repo.to_str().ok_or(GIT_BINDING)?.to_owned(),
         };
-        let format = tree.object_format();
+        Ok((store, state, context, tree.object_format()))
+    }
+
+    fn run(self, plan: Option<ValidatedPlan>) -> Result<Value, Error> {
+        let (store, state, context, format) = self.bound()?;
 
         if let Some(plan) = plan {
             if let Some(entry) = fs::read_dir(&state).map_err(|_| INVALID_STATE)?.next() {
@@ -443,15 +653,7 @@ impl Binding {
             return Ok(json!({"revision": 0}));
         }
 
-        // A native run publishes both files. Without the native lock, the
-        // directory holds a legacy or foreign checkpoint; reject it untouched
-        // rather than letting the store create a lock beside it.
-        for name in ["checkpoint.json", "checkpoint.lock"] {
-            if !fs::symlink_metadata(Path::new(&state).join(name)).is_ok_and(|meta| meta.is_file())
-            {
-                return Err(CHECKPOINT);
-            }
-        }
+        require_native_checkpoint(&state)?;
         let observer = json!([
             "metatron-mcp",
             state,
@@ -478,6 +680,18 @@ impl Binding {
             "observerCommand": observer,
         }))
     }
+}
+
+/// A native run publishes both files. Without the native lock, the directory
+/// holds a legacy or foreign checkpoint; reject it untouched rather than letting
+/// the store create a lock beside it.
+fn require_native_checkpoint(state: &str) -> Result<(), Error> {
+    for name in ["checkpoint.json", "checkpoint.lock"] {
+        if !fs::symlink_metadata(Path::new(state).join(name)).is_ok_and(|meta| meta.is_file()) {
+            return Err(CHECKPOINT);
+        }
+    }
+    Ok(())
 }
 
 /// A umask that strips owner read or write would publish `0600` state files

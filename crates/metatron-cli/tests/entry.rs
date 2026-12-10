@@ -689,3 +689,288 @@ fn routing_compile_rejects_conflicting_usage_and_unknown_subcommands() {
     refusal(output(cli().arg("routing")), 2, "usage");
     refusal(output(cli().args(["routing", "preview"])), 2, "usage");
 }
+
+// ---------------------------------------------------------------------------
+// routing preview and routing status (§3.4, §3.5, §3.9)
+// ---------------------------------------------------------------------------
+
+const OTHER_ROUTING_PLAN: &str = r#"{
+    "mode":"Standard", "max_parallel":4, "max_dispatches":12,
+    "tasks":[{
+        "id":"audit", "role":"FORGE", "archangel":"MICHAEL", "goal":"Audit",
+        "depends_on":[], "reads":[], "writes":[], "checks":["Test"], "skills":[]
+    }]
+}"#;
+
+/// Every path below `root` with its size, modification time and bytes, so a
+/// command that creates, rewrites or touches anything is visible.
+fn tree(root: &Path) -> Vec<(String, u64, std::time::SystemTime, Vec<u8>)> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, u64, std::time::SystemTime, Vec<u8>)>) {
+        let mut entries: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap()).collect();
+        entries.sort_by_key(|entry| entry.path());
+        for entry in entries {
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            let name = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            if metadata.is_dir() {
+                out.push((name, 0, metadata.modified().unwrap(), Vec::new()));
+                walk(root, &path, out);
+            } else {
+                out.push((
+                    name,
+                    metadata.len(),
+                    metadata.modified().unwrap(),
+                    fs::read(&path).unwrap_or_default(),
+                ));
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// Just the paths below `root`, for "did this refusal create anything?".
+fn names(root: &Path) -> Vec<String> {
+    tree(root).into_iter().map(|entry| entry.0).collect()
+}
+
+impl Routing {
+    fn preview(&self, policy: &Path, plan: &Path) -> Command {
+        let mut cmd = cli();
+        cmd.args(["routing", "preview"])
+            .arg("--policy")
+            .arg(policy)
+            .arg("--plan")
+            .arg(plan);
+        cmd
+    }
+
+    /// Compiles one artifact and writes it to `name` under this scratch dir.
+    fn compiled(&self, name: &str, snapshot: Option<&Path>) -> (PathBuf, Value) {
+        let path = self.scratch.path().join(name);
+        let mut cmd = self.compile();
+        cmd.arg("--out").arg(&path);
+        if let Some(snapshot) = snapshot {
+            cmd.arg("--snapshot").arg(snapshot);
+        }
+        let report = success(output(&mut cmd));
+        (path, report)
+    }
+}
+
+#[test]
+fn routing_preview_reports_the_frozen_decisions_of_a_compiled_policy() {
+    let routing = Routing::new();
+    let (policy, compiled) = routing.compiled("policy.json", None);
+    let (dated, dated_report) = routing.compiled("dated.json", Some(&routing.snapshot));
+    let before = tree(routing.scratch.path());
+
+    let preview = output(&mut routing.preview(&policy, &routing.plan));
+    assert_eq!(preview.status.code(), Some(0), "{preview:?}");
+    assert!(preview.stderr.is_empty(), "{preview:?}");
+    // Exactly one JSON object plus its newline.
+    assert!(preview.stdout.ends_with(b"\n"));
+    assert_eq!(
+        preview.stdout[..preview.stdout.len() - 1]
+            .iter()
+            .filter(|byte| **byte == b'\n')
+            .count(),
+        0
+    );
+
+    let report: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(report["policy_digest"], compiled["policy_digest"]);
+    assert_eq!(report["plan_digest"].as_str().unwrap().len(), 64);
+    assert_eq!(report["valid_until_unix_s"], Value::Null);
+    assert_eq!(report["expired"], false);
+    assert_eq!(
+        report["decisions"],
+        json!([
+            {
+                "task": "build",
+                "intent": "primary",
+                "ref": {"provider": "opencode", "model": "host-m-a"},
+                "reason": "route:forge-default",
+            },
+            {
+                "task": "build",
+                "intent": "fallback",
+                "ref": {"provider": "opencode", "model": "host-m-b"},
+                "reason": "route:forge-default",
+            },
+        ])
+    );
+
+    // An expired deadline is reported, and the command still succeeds.
+    let expired = success(output(&mut routing.preview(&dated, &routing.plan)));
+    assert_eq!(expired["policy_digest"], dated_report["policy_digest"]);
+    assert_eq!(expired["valid_until_unix_s"], json!(1_700_000_300u64));
+    assert_eq!(expired["expired"], true);
+    assert_eq!(expired["decisions"].as_array().unwrap().len(), 2);
+
+    assert_eq!(tree(routing.scratch.path()), before, "preview wrote a file");
+}
+
+#[test]
+fn routing_preview_refuses_foreign_plans_and_malformed_artifacts() {
+    let routing = Routing::new();
+    let other = routing.scratch.path().join("other-plan.json");
+    fs::write(&other, OTHER_ROUTING_PLAN).unwrap();
+    let (policy, _compiled) = routing.compiled("policy.json", None);
+    let broken = routing.scratch.path().join("broken.json");
+    fs::write(&broken, "").unwrap();
+    let files = names(routing.scratch.path());
+    let unchanged = |files: &Vec<String>, what: &str| {
+        assert_eq!(&names(routing.scratch.path()), files, "{what}");
+    };
+
+    refusal(
+        output(&mut routing.preview(&policy, &other)),
+        5,
+        "routing.preview.plan_mismatch",
+    );
+    unchanged(&files, "a foreign-plan refusal wrote a file");
+
+    // A file that is not a policy at all, and a directory in the policy slot.
+    for data in ["{}", "{\"policy_version\":1}", ""] {
+        fs::write(&broken, data).unwrap();
+        refusal(
+            output(&mut routing.preview(&broken, &routing.plan)),
+            2,
+            "routing.policy.invalid",
+        );
+    }
+    refusal(
+        output(&mut routing.preview(routing.scratch.path(), &routing.plan)),
+        2,
+        "routing.policy.invalid",
+    );
+    unchanged(&files, "a malformed-artifact refusal wrote a file");
+
+    let artifact: Value = serde_json::from_slice(&fs::read(&policy).unwrap()).unwrap();
+
+    let mut versioned = artifact.clone();
+    versioned["policy_version"] = json!(2);
+    fs::write(&broken, versioned.to_string()).unwrap();
+    refusal(
+        output(&mut routing.preview(&broken, &routing.plan)),
+        5,
+        "routing.policy.unsupported_version",
+    );
+
+    let mut tampered = artifact;
+    tampered["decisions"][0]["primary"]["ref"]["model"] = json!("host-substituted");
+    fs::write(&broken, tampered.to_string()).unwrap();
+    refusal(
+        output(&mut routing.preview(&broken, &routing.plan)),
+        2,
+        "routing.policy.digest_mismatch",
+    );
+    unchanged(&files, "a digest-mismatch refusal wrote a file");
+
+    refusal(
+        output(cli().args(["routing", "preview", "--policy"]).arg(&policy)),
+        2,
+        "usage",
+    );
+    refusal(
+        output(cli().args(["routing", "preview", "--unknown"])),
+        2,
+        "usage",
+    );
+    unchanged(&files, "a usage refusal wrote a file");
+}
+
+#[test]
+fn routing_status_reports_the_run_and_any_archived_policy_without_writing() {
+    let repo = Repo::new("sha1");
+    let routing = Routing::new();
+    let status = || {
+        let mut cmd = cli();
+        cmd.args(["routing", "status"])
+            .arg("--run-dir")
+            .arg(&repo.state)
+            .arg("--repo")
+            .arg(&repo.assigned)
+            .arg("--baseline")
+            .arg(&repo.baseline)
+            .arg("--source")
+            .arg(&repo.source)
+            .arg("--run-id")
+            .arg("entry-run");
+        cmd
+    };
+
+    // Before init there is no checkpoint to read, and the read-only command
+    // must not create the native lock in an unused directory.
+    refusal(output(&mut status()), 1, "checkpoint_unavailable");
+    assert!(fs::read_dir(&repo.state).unwrap().next().is_none());
+    success(output(&mut repo.run("init")));
+    let before = tree(&repo.state);
+
+    let plain = success(output(&mut status()));
+    assert_eq!(plain["run_id"], "entry-run");
+    assert_eq!(plain["state"], "running");
+    assert_eq!(plain["revision"], 0);
+    assert_eq!(plain["ready"], json!(["build"]));
+    assert_eq!(plain["policy"], Value::Null);
+    assert_eq!(tree(&repo.state), before, "status wrote a file");
+
+    // An archived policy under <run-dir>/routing/ (§6.4) is reported as read.
+    let (policy, compiled) = routing.compiled("policy.json", Some(&routing.snapshot));
+    let routing_dir = repo.state.join("routing");
+    fs::create_dir(&routing_dir).unwrap();
+    fs::write(
+        routing_dir.join(format!(
+            "policy-{}.json",
+            compiled["policy_digest"].as_str().unwrap()
+        )),
+        fs::read(&policy).unwrap(),
+    )
+    .unwrap();
+    let before_archive = tree(&repo.state);
+
+    let archived = success(output(&mut status()));
+    assert_eq!(
+        archived["policy"]["policy_digest"],
+        compiled["policy_digest"]
+    );
+    assert_eq!(
+        archived["policy"]["valid_until_unix_s"],
+        json!(1_700_000_300u64)
+    );
+    assert_eq!(archived["policy"]["expired"], true);
+    assert_eq!(archived["ready"], json!(["build"]));
+    assert_eq!(archived["revision"], 0);
+    assert_eq!(tree(&repo.state), before_archive, "status wrote a file");
+
+    // Two archived policies are not resolved by guessing.
+    let second = routing.scratch.path().join("second-snapshot.json");
+    let mut snapshot: Value = serde_json::from_str(ROUTING_SNAPSHOT).unwrap();
+    snapshot["observed_at_unix_s"] = json!(1_700_000_500u64);
+    fs::write(&second, snapshot.to_string()).unwrap();
+    let (other, other_report) = routing.compiled("other-policy.json", Some(&second));
+    assert_ne!(other_report["policy_digest"], compiled["policy_digest"]);
+    fs::write(
+        routing_dir.join(format!(
+            "policy-{}.json",
+            other_report["policy_digest"].as_str().unwrap()
+        )),
+        fs::read(&other).unwrap(),
+    )
+    .unwrap();
+    refusal(output(&mut status()), 2, "routing.status.policy_ambiguous");
+
+    assert_eq!(fs::read_dir(&repo.state).unwrap().count(), 3);
+    assert_eq!(
+        fs::read_dir(&routing_dir).unwrap().count(),
+        2,
+        "status changed the archive"
+    );
+}

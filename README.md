@@ -152,6 +152,71 @@ the TTL classes the compile actually used, so an identical input set always prod
 byte-identical output. `policy_digest` excludes its own field from the hash; re-deriving it
 from the emitted bytes reproduces the recorded value.
 
+### Reading a compiled policy
+
+`metatron routing preview` reports what one frozen policy would do for every task of a plan.
+It parses the artifact, verifies the artifact's own `policy_digest`, verifies that the
+policy's `plan_digest` is the plan you passed, and then prints one JSON object. It never
+activates the policy, recompiles it, or writes, locks or launches anything.
+
+```sh
+metatron routing preview --policy "$POLICY" --plan "$PLAN"
+```
+
+```json
+{
+  "policy_digest": "…",
+  "plan_digest": "…",
+  "valid_until_unix_s": 1700000300,
+  "expired": true,
+  "decisions": [
+    {"task":"build","intent":"primary","ref":{"provider":"opencode","model":"host-m-a"},
+     "reason":"route:forge-default"},
+    {"task":"build","intent":"fallback","ref":{"provider":"opencode","model":"host-m-b"},
+     "reason":"route:forge-default"}
+  ]
+}
+```
+
+- `decisions` is in plan order and holds one entry per frozen chain slot, so a task with a
+  fallback and an escalation yields `primary`, `fallback` and `escalation` entries. The
+  `reason` is the string the artifact already carries for that task; preview does not invent
+  a per-entry reason.
+- `expired` compares `valid_until_unix_s` against the wall clock at read time. Compile never
+  reads a clock, and preview reports expiry as a field rather than an exit status because
+  reading an expired policy is how you learn that recompilation is due.
+- Exit codes: `0` success, `2` a malformed artifact or invalid plan, `5` an unsupported
+  policy version or a policy compiled for a different plan
+  (`routing.preview.plan_mismatch`). A body that does not hash to its recorded
+  `policy_digest` is refused (`routing.policy.digest_mismatch`, exit `2`) instead of being
+  reported as an authoritative policy.
+
+`metatron routing status` reads one run directory's checkpoint and any archived policy the
+run directory carries, and prints the run id, state, revision, ready tasks and routing
+policy. `--run-dir` names the private run directory that holds `checkpoint.json`; the other
+four flags are the same binding `status` uses, because the checkpoint is reopened through
+the run identity it was created with.
+
+```sh
+metatron routing status --run-dir "$STATE" --source "$SOURCE" \
+  --baseline "$BASELINE" --repo "$ASSIGNED" --run-id "$RUN"
+```
+
+```json
+{"run_id":"run","state":"running","revision":0,"ready":["build"],
+ "policy":{"policy_digest":"…","valid_until_unix_s":1700000300,"expired":true}}
+```
+
+- `policy` is `null` when `<run-dir>/routing/` holds no `policy-<digest>.json` artifact.
+  Nothing is inferred from a preset or a plan.
+- Two archived policies are ambiguous in this slice, because no activation event exists that
+  could name the authoritative digest; status refuses (`routing.status.policy_ambiguous`,
+  exit `2`) rather than choosing. `preset-*`, `snapshot-*`, `overrides-*` and the Pro
+  artifacts in the same directory are not policies and are ignored.
+- The existing `status` command is unchanged; `routing status` is a separate subcommand and
+  is read-only. Neither command writes a policy, mutates a checkpoint or launches anything.
+
+
 ## The Archangels
 
 | Operational role | Archangel | Responsibility |

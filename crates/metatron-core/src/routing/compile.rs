@@ -297,6 +297,16 @@ impl From<spend::SpendError> for CompileError {
     }
 }
 
+/// Canonical digest of a validated plan under the `plan` artifact domain.
+///
+/// This is exactly the value [`compile`] writes into a policy artifact's
+/// `plan_digest` field. It is public so a reader can verify that an artifact
+/// belongs to a plan without reimplementing the canonical form; a second
+/// implementation would be free to drift from the writer.
+pub fn plan_digest(plan: &ValidatedPlan) -> Result<String, CompileError> {
+    Ok(plan_value(plan.plan())?.digest(ArtifactDomain::Plan))
+}
+
 /// Truncates a diagnostic or refusal message to [`MAX_MESSAGE_BYTES`] on a
 /// character boundary, so emitted strings stay bounded (§3.4).
 pub fn bounded(message: &str) -> String {
@@ -633,7 +643,7 @@ pub fn compile_with(
         None => None,
     };
     let preset_digest = preset_value(preset, &[])?.digest(ArtifactDomain::Preset);
-    let plan_digest = plan_value(plan.plan())?.digest(ArtifactDomain::Plan);
+    let plan_digest = plan_digest(plan)?;
     let approved_models_digest =
         approved_models_value(preset)?.digest(ArtifactDomain::ApprovedModels);
 

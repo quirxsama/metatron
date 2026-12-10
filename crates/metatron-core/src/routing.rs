@@ -40,6 +40,7 @@ pub mod capability;
 pub mod compile;
 pub mod independence;
 pub mod preset;
+pub mod preview;
 pub mod resolve;
 pub mod spend;
 
