@@ -20,6 +20,11 @@ use std::{
 use metatron_core::{
     lifecycle::{ObjectFormat, RunContext},
     plan::ValidatedPlan,
+    routing::{
+        capability::{self, HostSnapshot},
+        compile::{self, CompileError, OverridesDocument, RefusalClass},
+        preset::{self, Preset},
+    },
     runtime::{Runtime, RuntimeError},
     store::{CheckpointStore, StoreError},
 };
@@ -34,7 +39,9 @@ struct Error(&'static str, &'static str);
 
 const USAGE: Error = Error(
     "usage",
-    "Use validate PLAN [--emit-v2], init PLAN, or status. \
+    "Use validate PLAN [--emit-v2|--governance], init PLAN, status, or \
+     routing compile --preset PRESET --plan PLAN [--snapshot FILE] [--overrides FILE] \
+     [--out FILE] [--check]. \
      Init and status require --source SOURCE --baseline FULL_OID \
      --repo ASSIGNED --state PRIVATE_DIR --run-id ID.",
 );
@@ -62,21 +69,94 @@ const OUTPUT: Error = Error("output_failed", "Could not write the response.");
 ///
 /// `args` are the process arguments after `argv[0]`, in the order the process
 /// received them. The result is the process exit status: `0` on success, `2`
-/// for a usage refusal, and `1` for every other refusal. JSON responses are
+/// for a usage refusal, `1` for every other Community refusal, and the §3.9
+/// class code (`2`, `3`, `4` or `5`) for `routing compile`. JSON responses are
 /// written to standard output and JSON refusals to standard error.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
-    match execute(args.into_iter())
-        .and_then(|value| write_json(io::stdout().lock(), &value).map_err(|_| OUTPUT))
-    {
+    match execute(args.into_iter()).and_then(write_response) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(Error(code, message)) => {
+        Err(Failure::Community(Error(code, message))) => {
             let _ = write_json(
                 io::stderr().lock(),
                 &json!({"error": {"code": code, "message": message}}),
             );
             ExitCode::from(if code == USAGE.0 { 2 } else { 1 })
         }
+        Err(Failure::Routing(refusal)) => {
+            let RoutingFailure {
+                class,
+                code,
+                message,
+                task,
+            } = refusal;
+            let mut error = json!({"error": {"code": code, "message": message}});
+            if let Some(task) = task {
+                error["error"]["task"] = Value::String(task);
+            }
+            let _ = write_json(io::stderr().lock(), &error);
+            ExitCode::from(class.exit_code())
+        }
     }
+}
+
+/// One command's successful response.
+enum Response {
+    /// A JSON object written with the Community serialiser.
+    Json(Value),
+    /// Already-canonical bytes written verbatim plus one newline.
+    Canonical(Vec<u8>),
+}
+
+/// A refusal from one command.
+enum Failure {
+    /// The Community refusal shape used by `validate`, `init` and `status`.
+    Community(Error),
+    /// A structured `routing compile` refusal carrying its §3.9 exit class.
+    Routing(RoutingFailure),
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        Self::Community(error)
+    }
+}
+
+/// A `routing compile` refusal: stable code, bounded message and optional task.
+struct RoutingFailure {
+    class: RefusalClass,
+    code: &'static str,
+    message: String,
+    task: Option<String>,
+}
+
+impl RoutingFailure {
+    fn refusal(
+        class: RefusalClass,
+        code: &'static str,
+        message: impl Into<String>,
+        task: Option<&str>,
+    ) -> Failure {
+        Failure::Routing(Self {
+            class,
+            code,
+            message: compile::bounded(&message.into()),
+            task: task.map(str::to_owned),
+        })
+    }
+}
+
+fn write_response(response: Response) -> Result<(), Failure> {
+    let stdout = io::stdout().lock();
+    match response {
+        Response::Json(value) => write_json(stdout, &value),
+        Response::Canonical(bytes) => {
+            let mut out = stdout;
+            out.write_all(&bytes)
+                .and_then(|()| out.write_all(b"\n"))
+                .and_then(|()| out.flush())
+        }
+    }
+    .map_err(|_| Failure::Community(OUTPUT))
 }
 
 fn write_json(mut out: impl Write, value: &Value) -> io::Result<()> {
@@ -85,31 +165,191 @@ fn write_json(mut out: impl Write, value: &Value) -> io::Result<()> {
     out.flush()
 }
 
-fn execute(mut args: impl Iterator<Item = OsString>) -> Result<Value, Error> {
+fn execute(mut args: impl Iterator<Item = OsString>) -> Result<Response, Failure> {
     match args.next().as_deref().and_then(|arg| arg.to_str()) {
         Some("validate") => {
             let path = PathBuf::from(operand(args.next())?);
-            let emit_v2 = match args.next() {
-                None => false,
-                Some(arg) if arg == "--emit-v2" && args.next().is_none() => true,
-                _ => return Err(USAGE),
-            };
-            let plan = load_plan(&path)?;
-            if emit_v2 {
-                serde_json::to_value(plan.plan()).map_err(|_| INVALID_PLAN)
-            } else {
-                Ok(json!({"valid": true}))
+            match args.next() {
+                None => {
+                    load_plan(&path)?;
+                    Ok(Response::Json(json!({"valid": true})))
+                }
+                Some(flag) if flag == "--emit-v2" && args.next().is_none() => {
+                    let plan = load_plan(&path)?;
+                    Ok(Response::Json(
+                        serde_json::to_value(plan.plan()).map_err(|_| INVALID_PLAN)?,
+                    ))
+                }
+                Some(flag) if flag == "--governance" && args.next().is_none() => {
+                    let plan = load_plan(&path)?;
+                    Ok(Response::Json(
+                        json!({"valid": true, "governance": plan.governance()}),
+                    ))
+                }
+                _ => Err(USAGE.into()),
             }
         }
         Some("init") => {
             let path = PathBuf::from(operand(args.next())?);
             let binding = Binding::parse(args)?;
             let plan = load_plan(&path)?;
-            binding.run(Some(plan))
+            Ok(Response::Json(binding.run(Some(plan))?))
         }
-        Some("status") => Binding::parse(args)?.run(None),
-        _ => Err(USAGE),
+        Some("status") => Ok(Response::Json(Binding::parse(args)?.run(None)?)),
+        Some("routing") => routing(args),
+        _ => Err(USAGE.into()),
     }
+}
+
+/// `metatron routing ...` (§3.9).
+fn routing(mut args: impl Iterator<Item = OsString>) -> Result<Response, Failure> {
+    match args.next().as_deref().and_then(|arg| arg.to_str()) {
+        Some("compile") => routing_compile(args),
+        _ => Err(USAGE.into()),
+    }
+}
+
+/// `metatron routing compile` (§3.9): compile in memory, then report or write.
+///
+/// Nothing is written before compilation succeeds, and `--check` never writes.
+fn routing_compile(mut args: impl Iterator<Item = OsString>) -> Result<Response, Failure> {
+    let (mut preset_path, mut plan_path, mut snapshot_path, mut overrides_path, mut out) =
+        (None, None, None, None, None);
+    let mut check = false;
+
+    while let Some(flag) = args.next() {
+        match flag.to_str() {
+            Some("--check") => {
+                if check {
+                    return Err(USAGE.into());
+                }
+                check = true;
+            }
+            Some("--preset") => assign(&mut preset_path, args.next())?,
+            Some("--plan") => assign(&mut plan_path, args.next())?,
+            Some("--snapshot") => assign(&mut snapshot_path, args.next())?,
+            Some("--overrides") => assign(&mut overrides_path, args.next())?,
+            Some("--out") => assign(&mut out, args.next())?,
+            _ => return Err(USAGE.into()),
+        }
+    }
+
+    let preset_path = preset_path.ok_or(USAGE)?;
+    let plan_path = plan_path.ok_or(USAGE)?;
+
+    let source = read_bounded(&preset_path, preset::MAX_PRESET_BYTES).map_err(|_| {
+        RoutingFailure::refusal(
+            RefusalClass::InvalidInput,
+            preset::CODE_INVALID,
+            "the preset is not a readable bounded regular file",
+            None,
+        )
+    })?;
+    let preset = Preset::parse(&source).map_err(|error| {
+        RoutingFailure::refusal(
+            RefusalClass::for_code(error.code()),
+            error.code(),
+            error.message(),
+            None,
+        )
+    })?;
+
+    // A plan refusal stays exit 2 inside `routing compile` (§3.9), while the
+    // standalone `validate`/`init` commands keep their existing exit status.
+    let plan = load_plan(&plan_path).map_err(|Error(code, message)| {
+        RoutingFailure::refusal(RefusalClass::InvalidInput, code, message, None)
+    })?;
+
+    let snapshot = match snapshot_path {
+        None => None,
+        Some(path) => {
+            let source = read_bounded(&path, capability::MAX_SNAPSHOT_BYTES).map_err(|_| {
+                RoutingFailure::refusal(
+                    RefusalClass::HostProbeUnavailable,
+                    capability::CODE_SNAPSHOT_IO,
+                    "the host snapshot is not a readable bounded regular file",
+                    None,
+                )
+            })?;
+            Some(
+                HostSnapshot::parse(&source)
+                    .map_err(|error| compile_failure(CompileError::from_snapshot(&error)))?,
+            )
+        }
+    };
+
+    let overrides = match overrides_path {
+        None => None,
+        Some(path) => {
+            let source = read_bounded(&path, compile::MAX_OVERRIDES_BYTES).map_err(|_| {
+                RoutingFailure::refusal(
+                    RefusalClass::InvalidInput,
+                    compile::CODE_OVERRIDE_INVALID,
+                    "the override input is not a readable bounded regular file",
+                    None,
+                )
+            })?;
+            Some(OverridesDocument::parse(&source).map_err(compile_failure)?)
+        }
+    };
+
+    let policy = compile::compile_with(&plan, &preset, snapshot.as_ref(), overrides.as_ref())
+        .map_err(compile_failure)?;
+
+    if check {
+        return Ok(Response::Json(json!({
+            "valid": true,
+            "policy_digest": policy.policy_digest(),
+            "decisions": policy.decisions(),
+            "unknowns": policy.unknowns(),
+            "diagnostics": policy.diagnostics(),
+            "valid_until_unix_s": policy.valid_until_unix_s(),
+        })));
+    }
+
+    if let Some(path) = out {
+        fs::write(&path, policy.canonical_bytes()).map_err(|_| Failure::Community(OUTPUT))?;
+        return Ok(Response::Json(json!({
+            "policy_digest": policy.policy_digest(),
+            "out": path.display().to_string(),
+            "bytes": policy.canonical_bytes().len(),
+        })));
+    }
+
+    Ok(Response::Canonical(policy.canonical_bytes().to_vec()))
+}
+
+fn compile_failure(error: CompileError) -> Failure {
+    RoutingFailure::refusal(error.class(), error.code(), error.message(), error.task())
+}
+
+fn assign(slot: &mut Option<PathBuf>, arg: Option<OsString>) -> Result<(), Failure> {
+    if slot.is_some() {
+        return Err(USAGE.into());
+    }
+    *slot = Some(PathBuf::from(operand(arg)?));
+    Ok(())
+}
+
+/// Reads one bounded regular file without following a final symlink or blocking
+/// on a replaced FIFO, matching the plan loader's discipline.
+fn read_bounded(path: &Path, max: usize) -> io::Result<String> {
+    let max = u64::try_from(max).map_err(|_| io::ErrorKind::InvalidInput)?;
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let file = File::from(rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )?);
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > max {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut text = String::new();
+    file.take(max + 1).read_to_string(&mut text)?;
+    Ok(text)
 }
 
 fn operand(arg: Option<OsString>) -> Result<OsString, Error> {
@@ -372,12 +612,22 @@ mod tests {
     #[test]
     fn public_entry_point_matches_the_binary() {
         let validate = vec![OsString::from("validate"), example_plan().into_os_string()];
+        let mut governance = validate.clone();
+        governance.push("--governance".into());
         let usage = Vec::new();
 
         let (code, stdout, stderr) = capture(validate.clone());
         assert_eq!(code, ExitCode::SUCCESS);
         assert_eq!(stdout, b"{\"valid\":true}\n");
         assert!(stderr.is_empty());
+
+        let (code, stdout, stderr) = capture(governance.clone());
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(stderr.is_empty());
+        let report: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(report["valid"], true);
+        assert_eq!(report["governance"]["policy_version"], 1);
+        assert!(report["governance"]["findings"].is_array());
 
         let (code, stdout, stderr) = capture(usage.clone());
         assert_eq!(code, ExitCode::from(2));
@@ -386,7 +636,7 @@ mod tests {
         assert_eq!(error["error"]["code"], "usage");
         assert_eq!(error["error"]["message"], USAGE.1);
 
-        for args in [validate, usage] {
+        for args in [validate, governance, usage] {
             let (code, stdout, stderr) = capture(args.clone());
             if let Some((status, binary_stdout, binary_stderr)) = spawn(&args) {
                 assert_eq!(code, ExitCode::from(status as u8), "{args:?}");

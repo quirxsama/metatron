@@ -442,3 +442,250 @@ fn competing_initializers_publish_only_one_run() {
     refusal(loser, 1, "state_not_empty");
     assert_eq!(success(output(&mut repo.run("status")))["revision"], 0);
 }
+
+// ---------------------------------------------------------------------------
+// routing compile (§3.9)
+// ---------------------------------------------------------------------------
+
+const ROUTING_PLAN: &str = r#"{
+    "mode":"Standard", "max_parallel":4, "max_dispatches":12,
+    "tasks":[{
+        "id":"build", "role":"FORGE", "archangel":"MICHAEL", "goal":"Implement",
+        "depends_on":[], "reads":[], "writes":[], "checks":["Test"], "skills":[]
+    }]
+}"#;
+
+const ROUTING_SNAPSHOT: &str = r#"{
+    "snapshot_version":1, "observed_at_unix_s":1700000000,
+    "host":{"features":{"catalog_complete":true}},
+    "providers":[{"provider_id":"opencode","auth_status":"ready","models":[
+        {"model_id":"host-m-a","availability":"available",
+         "capabilities":{"tool_calling":false,"structured_output":true}},
+        {"model_id":"host-m-b","availability":"available",
+         "capabilities":{"tool_calling":false,"structured_output":true}}
+    ]}]
+}"#;
+
+fn routing_preset() -> Value {
+    json!({
+        "preset_version": 1,
+        "preset_id": "community-default",
+        "selection_mode": "preferred",
+        "unknown_capability_policy": "allow_unknown",
+        "freshness": {"capability_ttl_s": 60, "availability_ttl_s": 300},
+        "models": [
+            {"id":"m-a","provider":"opencode","model":"host-m-a","cost_tier":"standard","family":null},
+            {"id":"m-b","provider":"opencode","model":"host-m-b","cost_tier":"economy","family":null}
+        ],
+        "routes": [{
+            "route_id":"forge-default","class":"implementation",
+            "primary":"m-a","fallbacks":["m-b"]
+        }],
+        "fallback": {
+            "on_route_failure":"next_fallback",
+            "on_attempt_failure":"retry_same",
+            "max_fallbacks":3,
+            "max_escalations":0
+        },
+        "spend": {"max_dispatches":12,"max_cost_tier":"premium"}
+    })
+}
+
+struct Routing {
+    scratch: TempDir,
+    preset: PathBuf,
+    plan: PathBuf,
+    snapshot: PathBuf,
+}
+
+impl Routing {
+    fn new() -> Self {
+        let scratch = tempfile::tempdir().unwrap();
+        let preset = scratch.path().join("preset.json");
+        let plan = scratch.path().join("plan.json");
+        let snapshot = scratch.path().join("snapshot.json");
+        fs::write(&preset, routing_preset().to_string()).unwrap();
+        fs::write(&plan, ROUTING_PLAN).unwrap();
+        fs::write(&snapshot, ROUTING_SNAPSHOT).unwrap();
+        Self {
+            scratch,
+            preset,
+            plan,
+            snapshot,
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = cli();
+        cmd.args(["routing", "compile"]);
+        cmd
+    }
+
+    fn compile(&self) -> Command {
+        let mut cmd = self.command();
+        cmd.arg("--preset")
+            .arg(&self.preset)
+            .arg("--plan")
+            .arg(&self.plan);
+        cmd
+    }
+}
+
+#[test]
+fn routing_compile_prints_one_policy_and_check_writes_nothing() {
+    let routing = Routing::new();
+    let first = output(&mut routing.compile());
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    assert!(first.stderr.is_empty(), "{first:?}");
+    let policy: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(policy["policy_version"], 1);
+    assert_eq!(policy["preset_id"], "community-default");
+    assert_eq!(policy["decisions"][0]["task"], "build");
+    assert_eq!(policy["valid_until_unix_s"], Value::Null);
+    assert_eq!(policy["policy_digest"].as_str().unwrap().len(), 64);
+    // stdout is exactly one canonical object plus its newline.
+    assert!(first.stdout.ends_with(b"\n"));
+    assert_eq!(
+        first.stdout[..first.stdout.len() - 1]
+            .iter()
+            .filter(|b| **b == b'\n')
+            .count(),
+        0
+    );
+
+    let again = output(&mut routing.compile());
+    assert_eq!(first.stdout, again.stdout, "compile is not byte-identical");
+
+    let out = routing.scratch.path().join("policy.json");
+    let checked = output(routing.compile().arg("--check").arg("--out").arg(&out));
+    assert_eq!(checked.status.code(), Some(0), "{checked:?}");
+    assert!(!out.exists(), "--check wrote an artifact");
+    let report: Value = serde_json::from_slice(&checked.stdout).unwrap();
+    assert_eq!(report["valid"], true);
+    assert_eq!(report["policy_digest"], policy["policy_digest"]);
+
+    let written = output(routing.compile().arg("--out").arg(&out));
+    assert_eq!(written.status.code(), Some(0), "{written:?}");
+    let bytes = fs::read(&out).unwrap();
+    assert_eq!(bytes, &first.stdout[..first.stdout.len() - 1]);
+    let report: Value = serde_json::from_slice(&written.stdout).unwrap();
+    assert_eq!(report["policy_digest"], policy["policy_digest"]);
+
+    // A snapshot changes validity and is recorded by digest.
+    let with_snapshot = output(routing.compile().arg("--snapshot").arg(&routing.snapshot));
+    assert_eq!(with_snapshot.status.code(), Some(0), "{with_snapshot:?}");
+    let policy: Value = serde_json::from_slice(&with_snapshot.stdout).unwrap();
+    assert_eq!(policy["valid_until_unix_s"], json!(1_700_000_300u64));
+    assert_eq!(
+        policy["capability_snapshot_digest"].as_str().unwrap().len(),
+        64
+    );
+}
+
+#[test]
+fn routing_compile_maps_refusals_to_the_documented_exit_codes() {
+    let routing = Routing::new();
+
+    let invalid = routing.scratch.path().join("invalid.json");
+    fs::write(&invalid, "{\"preset_version\":1}").unwrap();
+    refusal(
+        output(
+            routing
+                .command()
+                .arg("--preset")
+                .arg(&invalid)
+                .arg("--plan")
+                .arg(&routing.plan),
+        ),
+        2,
+        "routing.preset.invalid",
+    );
+
+    let mut versioned = routing_preset();
+    versioned["preset_version"] = json!(2);
+    fs::write(&invalid, versioned.to_string()).unwrap();
+    refusal(
+        output(
+            routing
+                .command()
+                .arg("--preset")
+                .arg(&invalid)
+                .arg("--plan")
+                .arg(&routing.plan),
+        ),
+        5,
+        "routing.preset.unsupported_version",
+    );
+
+    let mut costly = routing_preset();
+    costly["spend"]["max_cost_tier"] = json!("economy");
+    fs::write(&invalid, costly.to_string()).unwrap();
+    refusal(
+        output(
+            routing
+                .command()
+                .arg("--preset")
+                .arg(&invalid)
+                .arg("--plan")
+                .arg(&routing.plan),
+        ),
+        3,
+        "routing.spend.cost_tier",
+    );
+
+    let mut required = routing_preset();
+    required["routes"][0]["requires"] = json!(["tool_calling"]);
+    fs::write(&invalid, required.to_string()).unwrap();
+    let result = output(
+        routing
+            .command()
+            .arg("--preset")
+            .arg(&invalid)
+            .arg("--plan")
+            .arg(&routing.plan)
+            .arg("--snapshot")
+            .arg(&routing.snapshot),
+    );
+    refusal(result, 3, "routing.capability.unsatisfied");
+
+    let missing = routing.scratch.path().join("absent.json");
+    refusal(
+        output(routing.compile().arg("--snapshot").arg(&missing)),
+        4,
+        "routing.snapshot.io",
+    );
+
+    let bad_plan = routing.scratch.path().join("bad-plan.json");
+    fs::write(&bad_plan, "{\"secret-marker\":1}").unwrap();
+    refusal(
+        output(
+            routing
+                .command()
+                .arg("--preset")
+                .arg(&routing.preset)
+                .arg("--plan")
+                .arg(&bad_plan),
+        ),
+        2,
+        "invalid_plan",
+    );
+
+    refusal(
+        output(cli().args(["routing", "compile", "--preset"])),
+        2,
+        "usage",
+    );
+}
+
+#[test]
+fn routing_compile_rejects_conflicting_usage_and_unknown_subcommands() {
+    let routing = Routing::new();
+    refusal(
+        output(routing.compile().arg("--preset").arg(&routing.preset)),
+        2,
+        "usage",
+    );
+    refusal(output(routing.compile().arg("--unknown")), 2, "usage");
+    refusal(output(cli().arg("routing")), 2, "usage");
+    refusal(output(cli().args(["routing", "preview"])), 2, "usage");
+}

@@ -1,7 +1,8 @@
 # Routing preset compiler and Model Intelligence Router
 
-Status: proposed design (P4D). Read-only deliverable. No implementation, no source changes,
-no model claims.
+Status: proposed design (P4D), with a P4–P6 kickoff update against Community 4.1.0.
+The [kickoff update](#15-p4p6-kickoff-against-community-410) supersedes the
+original checkpoint-version proposal. Design approval and implementation are pending.
 
 Reviewed inputs: `ARCHITECTURE.md`, `FEATURE_MATRIX.md`, `THREAT_MODEL.md`, `ROADMAP.md`,
 `CURRENT_STATE.md`, `metatron-core` plan/lifecycle/runtime/store sources, plan v2 schema.
@@ -108,9 +109,11 @@ checks:  > 4 +1
 tier = score <= 1 ? low : score <= 4 ? moderate : high
 ```
 
-Decision records store the tier and the exact basis codes (`risk_high`, `writes_gt_2`,
-`reads_gt_6`, `deps_gt_4`, `checks_gt_4`). The classifier version is part of the policy
-digest. These thresholds are policy heuristics, not model facts.
+Decision records store the tier and applicable basis codes in this order:
+`risk_medium` / `risk_high` / `risk_critical`, `writes_gt_2` / `writes_gt_8`,
+`reads_gt_6`, `deps_gt_4`, `checks_gt_4`. Absent or low risk contributes no code.
+Use only `writes_gt_8` when both write thresholds match. The classifier version
+is part of the policy digest. These thresholds are policy heuristics, not model facts.
 
 ---
 
@@ -363,14 +366,14 @@ bounded strings. Neither array may contain executable instructions or free-form 
 Rules:
 
 - `policy_digest` is not part of its own hash. Compute
-  `sha256("metatron.routing.policy.v1\0" || canonical_bytes(policy_without_digest))`.
+  `sha256("metatron/routing/v1/policy\0" || canonical_bytes(policy_without_digest))`.
 - `preset_id` is the Community preset identifier, or null for a MIR policy.
 - `preset_digest` is the digest of the archived preset (null for MIR); it binds route and
   override provenance to the policy. `override_digest` is the digest of the override input
   when overrides are supplied separately (null when absent). `price_book_digest` is non-null
   for Pro estimates and null in Community.
-- `plan_digest` is `sha256("metatron.plan.v2\0" || canonical_bytes(plan))`; it must equal the
-  run plan at activation.
+- `plan_digest` is `sha256("metatron/routing/v1/plan\0" || canonical_bytes(plan))`; it must
+  equal the run plan at activation.
 - `approved_models_digest` covers the preset model set, or the Pro pool digest.
 - `valid_until_unix_s` is derived only from input observation times and TTLs. Compile never
   reads a clock. Activation and reservation reject a policy at/past its validity
@@ -491,14 +494,21 @@ filter.
 
 ### 3.8 Determinism and canonicalization
 
-- Canonical JSON v1: UTF-8, compact separators, struct field order, `BTreeMap` for maps,
-  integers only, no floating point, no timestamps outside explicit inputs, no locale.
+- Canonical JSON v1: UTF-8, compact separators, integers only, no floating point, no
+  timestamps outside explicit inputs, no locale. Objects are key-sorted bytewise, so
+  canonical bytes never depend on struct declaration order; a field order that carries
+  meaning belongs in an array, not in an object. Arrays keep semantic order (§3.8 below).
 - Arrays: plan order for decisions; declared order for chains and models; sorted order for
   unknown/diagnostic lists where order has no semantic meaning.
 - No wall clock in compile. `valid_until` is a function of observation times and TTLs.
-- Digests use domain separation and the exact canonical bytes. The same canonicalization
-  applies to preset, snapshot, registry, pool and price-book digests with their own domain
-  prefixes; arrays with no semantic order are sorted.
+- Digests use domain separation and the exact canonical bytes: for artifact domain `<d>`,
+  the preimage is `b"metatron/routing/v1/" + d + b"\0"` followed by the canonical bytes,
+  digested with SHA-256 and rendered as lowercase hex. Domains are the closed set
+  `preset`, `plan`, `snapshot`, `registry`, `pool`, `price_book`, `override`, `policy`,
+  `approved_models`. The prefix is part of the on-disk contract and is versioned,
+  never tuned: changing it changes every stored digest. Preset, snapshot, registry, pool and
+  price-book digests use the same construction with their own domain; arrays with no
+  semantic order are sorted.
 - Same preset + plan + snapshot + options compile to identical bytes on every platform and
   every invocation; selection is a lookup and is identical for the same policy + history.
 - All IDs compare bytewise; no Unicode normalization is applied.
@@ -1610,5 +1620,63 @@ is never converted to a permissive default.
 10. Confirm that budget-triggered Adaptive rerouting defaults to halt (`allow_budget_reroute
     = false`); enabling it is an explicit MIR profile choice.
 
-No source code, commit, merge, deployment or delegation was performed. This document is the
-only file written.
+## 15. P4–P6 kickoff against Community 4.1.0
+
+The released core writes checkpoint v3 and checks for that exact version on live
+and archived replay (`crates/metatron-core/src/lifecycle.rs`). The v1-to-v2
+migration in §6, its L12 test, and §14 item 2 describe an older baseline. Do not
+apply them to 4.1.0. Plan schema v2 is separate and stays unchanged.
+
+### P4: compile first, activate separately
+
+1. Start with the Community manual preset compiler: validated plan, explicit preset
+   and explicit capability snapshot in; deterministic policy artifact out. It can
+   be exercised offline without a checkpoint write or provider call. Verify stable
+   bytes and digests, scope and cap preservation, and refusal when a required
+   capability is unknown.
+2. Treat activation and replay as a separate deliverable. If routing events are
+   persisted, the proposed path is to write v4 for routing-enabled runs while
+   retaining v3 live and archived replay under the existing v3 validation rules.
+   Keep unrouted runs on v3. Gate routing events on the checkpoint version; never
+   reinterpret a v3 journal as v4. Verify old-run resume and Pro memory import,
+   v4 replay, and rejection of unsupported versions and routing events in v3.
+   This compatibility contract replaces the approval proposed in §14 item 2.
+3. Build Pro registry and MIR on the same compiler contract. Reuse the existing
+   Pro budget journal and project isolation. The first budget approval already
+   freezes the ceiling; the tightening language in §4.6 does not authorize a
+   second mechanism. Live routing stays gated on proof of explicit requested
+   and observed served model identity (§13), with unknowns reported as such.
+
+### P5: Hermes and Michael Swarm
+
+Community can reserve work for multiple roles in parallel when dependencies and
+write scopes allow. The MCP conductor exposes reservation and lifecycle controls;
+neither it nor the CLI launches agents. The OpenCode adapter can contact the host,
+but a dispatch loop must still connect it to the ledger. Keep bounded multi-role
+execution as the normal path in that loop. Run required mechanical
+checks against the integrated artifact and reuse evidence only when its binding
+is still valid. Avoid separate reviewer dispatches for each small edit; retain
+independent review where the task or its risk requires it.
+
+The first execution slice needs P4, the OpenCode and Git integration gates
+(P2A/P2B), and the shared-core performance governor (P1P). Benchmark a normal
+run and each candidate profile on the same workload with the same verification
+gates. Record actual wall time and measured usage when available; leave missing
+usage unknown. Add swarm execution only where the task graph allows independent
+work with disjoint write scopes and reserved verification capacity.
+
+### P6: Mission Control
+
+Design the first read-only run view against the observer contract. Verify the
+integrated view on real P4/P5 run events before claiming live support. Keep any
+operator controls behind the loopback session, origin and CSRF gates; test those
+gates independently of rendered browser behavior. Verify that the view reflects
+event order, stale connections and reconnects rather than substituting demo data.
+
+The current MCP `status` response is a snapshot, not an event feed. Use
+`metatron_core::runtime::Snapshot::events()` as the source for the feed: it
+exposes only persisted events, excluding projected recovery fences. Resume by
+persisted revision within the bound run. If the run binding changes or the
+client cursor is ahead of the persisted revision, require a fresh snapshot.
+Project an explicit set of display fields rather than exposing raw journal
+payloads to the browser.

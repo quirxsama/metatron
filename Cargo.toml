@@ -12,6 +12,7 @@ repository = "https://github.com/quirxsama/metatron"
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11.2"
 tempfile = "3"
 # The host client only speaks plaintext HTTP to a loopback host, so TLS, gzip
 # and the JSON integrations are disabled: fewer crates to resolve offline.

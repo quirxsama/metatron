@@ -17,7 +17,7 @@ Mode: Orchestra, ceilings 10 concurrent workers and 40 dispatches; retries are d
 | P1I | P1H, P1S, P1B | MICHAEL | Integrate across one validated lifecycle snapshot and reservation transaction, with bounded checkpoint headroom; verify transactional concurrency and recovery | Linux: 49 workspace tests and Clippy passed; closed by P1R |
 | P1R | P1I, P1SH, P1A2, P1B-F, P1A-F | RAPHAEL | Integrated technical review, report severity and test evidence | Pass: no Critical; both Highs fixed and re-verified |
 | P1D | P1R | RAZIEL | Read-only design: Specialist Request Protocol, complexity governor and shared performance invariants | Delivered: docs/design/srp-performance.md |
-| P1P | P1R, P1D | MICHAEL | Complexity governor, event-driven overhead budgets, evidence reuse and time-aware admission; preservation tests for every gate | Pending |
+| P1P | P1R, P1D | MICHAEL | Complexity governor, event-driven overhead budgets, evidence reuse and time-aware admission; preservation tests for every gate | Started: local core overhead baseline and opt-in governor report; admission unchanged |
 | P1SRP | P1R, P1D | MICHAEL | Structured specialist requests, five decisions, deduplication, bounded dispatches and durable audit | Pending |
 | P2D | P0 | RAZIEL | Read-only host contract design from Phase 0 findings | Delivered; [contract](ARCHITECTURE.md#host-adapter-and-recovery), no live host probe |
 | P2A | P1R, P2D | MICHAEL | Official OpenCode SDK/API capability probe and native adapter; real Linux checks plus independently labeled mocks | Linux: 68 adapter tests, Clippy, rustdoc; live round trip passed. Live interrupt and recovery unproven |
@@ -27,7 +27,7 @@ Mode: Orchestra, ceilings 10 concurrent workers and 40 dispatches; retries are d
 | P2C | P1R, P2C-D | MICHAEL | Local MCP, tool authorization and protocol tests; mutation cannot fake host observations | Delivered: independently verified; live OpenCode 2.5.0 observer discovery in both protocol families |
 | P3A | P2A, P2B | MICHAEL | Portable v4 skill, profile and specialist contracts, named activation, manual model configuration and migration/install path | Pending |
 | P3B | P2A, P2C | MICHAEL | CLI/TUI using runtime projections; JSON errors, keyboard and resize verification | Pending |
-| P4 | P1R, P4D | RAZIEL → MICHAEL | Separate private build and core pin, project memory, routing compiler, MIR and budget decisions; isolation, determinism and edition parity tests | Pending |
+| P4 | P1R, P4D | RAZIEL → MICHAEL | Separate private build and core pin, project memory, routing compiler, MIR and budget decisions; isolation, determinism and edition parity tests | Started: Pro budget and memory MVP; Community routing compiler complete offline (classifier, strict preset reader, route resolution, capability screening, independence, spend validation, canonical policy artifact) behind `metatron routing compile`; MIR registry and activation pending |
 | P4D | P1R | RAZIEL | Read-only design: routing preset compiler, MIR registry/policies, recompile triggers and cost separation | Delivered: docs/design/routing-mir.md |
 | P5 | P4, P2A, P2B, P1P | MICHAEL | Hermes profiles on the optimized shared core, risk hard gates and swarm; controlled benchmark evidence | Pending |
 | P6 | P4, P5, P2C | JOPHIEL → MICHAEL → GABRIEL | Mission Control using real event stream; sessions/CSRF/origin tests and rendered verification | Pending |

@@ -363,6 +363,69 @@ fn unsupported_version(version: u64) -> PlanError {
     PlanError::Invalid(format!("unsupported plan_version: {version}"))
 }
 
+/// Version of the complexity-governor report policy.
+pub const GOVERNOR_POLICY_VERSION: u32 = 1;
+
+/// Whether a governor finding is advisory or, in a later enforcement slice, blocking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GovernorSeverity {
+    Reject,
+    Warn,
+}
+
+/// The deterministic findings currently produced by the governor report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GovernorCode {
+    TaskCount,
+    WriterCount,
+    PlanningTaskCount,
+    DocScopeCount,
+    ChecksPerTask,
+    VerificationTaskCount,
+    ScoutTaskCount,
+    DuplicateWork,
+    OverlappingWriters,
+}
+
+/// One deterministic governor finding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GovernorFinding {
+    pub code: GovernorCode,
+    pub severity: GovernorSeverity,
+    pub measured: usize,
+    pub limit: usize,
+    /// Task ids in plan order and, for overlap findings, the first overlapping scope pair.
+    pub evidence: Vec<String>,
+}
+
+/// Deterministic, serializable governor report. It is recomputable from the plan
+/// and the policy version; it is not persisted in a checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GovernorReport {
+    pub policy_version: u32,
+    pub findings: Vec<GovernorFinding>,
+}
+
+impl GovernorReport {
+    /// True when a finding has [`GovernorSeverity::Reject`]. This is informational
+    /// until a later slice wires rejection into plan admission.
+    pub fn rejected(&self) -> bool {
+        self.findings
+            .iter()
+            .any(|finding| finding.severity == GovernorSeverity::Reject)
+    }
+
+    pub fn warnings(&self) -> impl Iterator<Item = &GovernorFinding> {
+        self.findings
+            .iter()
+            .filter(|finding| finding.severity == GovernorSeverity::Warn)
+    }
+}
+
 #[derive(Debug)]
 pub struct ValidatedPlan {
     plan: Plan,
@@ -414,6 +477,14 @@ impl ValidatedPlan {
         }
         let priority = graph_priority(&plan.tasks)?;
         Ok(Self { plan, priority })
+    }
+
+    /// Deterministic advisory report over this validated plan.
+    ///
+    /// Computed on demand so checkpoint replay and scheduling do not pay for
+    /// a report they do not use.
+    pub fn governance(&self) -> GovernorReport {
+        assess(&self.plan)
     }
 
     /// The normalized v2 wire data, retaining the original task order.
@@ -480,6 +551,213 @@ impl ValidatedPlan {
         }
         batch
     }
+}
+
+/// Builds the deterministic report for a plan. Pure: no model call, no clock, no
+/// mutation. Two runs over equal plans produce equal reports.
+fn assess(plan: &Plan) -> GovernorReport {
+    let tasks = &plan.tasks;
+    let mut findings = Vec::new();
+    report_count_limits(plan, &mut findings);
+
+    let keys: Vec<WorkKey> = tasks
+        .iter()
+        .map(|task| WorkKey {
+            role: task.role,
+            goal: normalized_work_text(&task.goal),
+            writes: sorted_writes(task),
+        })
+        .collect();
+
+    // DuplicateWork: group tasks by role, normalized goal and sorted write set.
+    let mut grouped = vec![false; tasks.len()];
+    for (i, key) in keys.iter().enumerate() {
+        if grouped[i] {
+            continue;
+        }
+        let mut group = vec![i];
+        for (j, other) in keys.iter().enumerate().skip(i + 1) {
+            if other == key {
+                group.push(j);
+                grouped[j] = true;
+            }
+        }
+        if group.len() > 1 {
+            findings.push(GovernorFinding {
+                code: GovernorCode::DuplicateWork,
+                severity: GovernorSeverity::Reject,
+                measured: group.len(),
+                limit: 1,
+                evidence: group.iter().map(|&index| tasks[index].id.clone()).collect(),
+            });
+        }
+    }
+
+    // OverlappingWriters: unrelated tasks that write an overlapping scope. The
+    // scheduler already serializes them; this only names the missing ordering.
+    let ancestors = ancestor_matrix(tasks);
+    for (i, first) in tasks.iter().enumerate() {
+        for (offset, second) in tasks.iter().enumerate().skip(i + 1) {
+            if ancestors[i][offset] || ancestors[offset][i] {
+                continue;
+            }
+            if let Some((left, right)) = first_overlapping_writes(first, second) {
+                findings.push(GovernorFinding {
+                    code: GovernorCode::OverlappingWriters,
+                    severity: GovernorSeverity::Warn,
+                    measured: 1,
+                    limit: 0,
+                    evidence: vec![
+                        first.id.clone(),
+                        second.id.clone(),
+                        left.to_owned(),
+                        right.to_owned(),
+                    ],
+                });
+            }
+        }
+    }
+
+    GovernorReport {
+        policy_version: GOVERNOR_POLICY_VERSION,
+        findings,
+    }
+}
+
+fn report_count_limits(plan: &Plan, findings: &mut Vec<GovernorFinding>) {
+    use GovernorCode as Code;
+
+    let risk = match plan.risk {
+        Some(Risk::Low) => 1,
+        None | Some(Risk::Medium) => 2,
+        Some(Risk::High) => 3,
+        Some(Risk::Critical) => 4,
+    };
+    let writes: HashSet<_> = plan.tasks.iter().flat_map(|task| &task.writes).collect();
+    let writer_count = plan
+        .tasks
+        .iter()
+        .filter(|task| !task.writes.is_empty())
+        .count();
+    let doc_count = writes.iter().filter(|scope| scope.ends_with(".md")).count();
+    let count_roles = |roles: &[Role]| {
+        plan.tasks
+            .iter()
+            .filter(|task| roles.contains(&task.role))
+            .count()
+    };
+    let mut report = |code, measured, limit, task_id: Option<&str>| {
+        if measured > limit {
+            findings.push(GovernorFinding {
+                code,
+                severity: GovernorSeverity::Reject,
+                measured,
+                limit,
+                evidence: task_id.map(str::to_owned).into_iter().collect(),
+            });
+        }
+    };
+
+    report(
+        Code::TaskCount,
+        plan.tasks.len(),
+        plan.max_dispatches.min(1 + 2 * writes.len() + 2 * risk),
+        None,
+    );
+    report(
+        Code::WriterCount,
+        writer_count,
+        writes.len().max(1) + 1 + usize::from(risk >= 3),
+        None,
+    );
+    report(
+        Code::PlanningTaskCount,
+        count_roles(&[Role::Visionary, Role::Architect]),
+        risk,
+        None,
+    );
+    report(Code::DocScopeCount, doc_count, risk, None);
+    for task in &plan.tasks {
+        report(
+            Code::ChecksPerTask,
+            task.checks.len(),
+            2 + 2 * risk,
+            Some(&task.id),
+        );
+    }
+    report(
+        Code::VerificationTaskCount,
+        count_roles(&[Role::Oracle, Role::Sentinel]),
+        risk,
+        None,
+    );
+    report(
+        Code::ScoutTaskCount,
+        count_roles(&[Role::Scout]),
+        risk,
+        None,
+    );
+}
+
+#[derive(PartialEq, Eq)]
+struct WorkKey {
+    role: Role,
+    goal: String,
+    writes: Vec<String>,
+}
+
+fn normalized_work_text(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn sorted_writes(task: &Task) -> Vec<String> {
+    let mut writes = task.writes.clone();
+    writes.sort();
+    writes
+}
+
+fn first_overlapping_writes<'a>(a: &'a Task, b: &'a Task) -> Option<(&'a str, &'a str)> {
+    a.writes.iter().find_map(|left| {
+        b.writes
+            .iter()
+            .find(|right| scopes_overlap(left, right))
+            .map(|right| (left.as_str(), right.as_str()))
+    })
+}
+
+/// `ancestors[i][j]` is true when task `i` transitively depends on task `j`.
+///
+/// Validated plans are acyclic; the visited guard keeps a malformed plan from
+/// looping if this helper is ever used before graph validation.
+fn ancestor_matrix(tasks: &[Task]) -> Vec<Vec<bool>> {
+    let mut ids = HashMap::new();
+    for (index, task) in tasks.iter().enumerate() {
+        ids.entry(task.id.as_str()).or_insert(index);
+    }
+    let mut ancestors = vec![vec![false; tasks.len()]; tasks.len()];
+    for (index, task) in tasks.iter().enumerate() {
+        let mut stack: Vec<usize> = task
+            .depends_on
+            .iter()
+            .filter_map(|dependency| ids.get(dependency.as_str()).copied())
+            .collect();
+        while let Some(parent) = stack.pop() {
+            if parent == index || ancestors[index][parent] {
+                continue;
+            }
+            ancestors[index][parent] = true;
+            stack.extend(
+                tasks[parent]
+                    .depends_on
+                    .iter()
+                    .filter_map(|dependency| ids.get(dependency.as_str()).copied()),
+            );
+        }
+    }
+    ancestors
 }
 
 fn validate_size(plan: &Plan) -> Result<(), PlanError> {

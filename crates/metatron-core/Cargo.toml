@@ -10,4 +10,5 @@ description = "Deterministic local orchestration primitives for Metatron"
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true

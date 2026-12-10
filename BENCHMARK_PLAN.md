@@ -12,6 +12,31 @@ The harness extracts the helper and example at the pinned commit, checks the exa
 
 Synthetic handle/evidence fixtures only. Zero model calls. These samples establish scheduler/helper overhead, not software delivery time, correctness of real worker output, or a Pro speed claim. Do not compare CLI process-per-transition timing directly to a single-process Rust timed path.
 
+## Community 4.1.0 local baseline
+
+Run `cargo run --release --locked --offline -p metatron-core --example overhead`.
+The fixture uses 40 independent tasks across two roles and a 10-slot wave. It
+checks the initial task order and that all 10 durable reservations fill the
+wave. One untimed warmup is discarded; the example reports 10 raw samples and
+the median in nanoseconds. Plan validation and checkpoint creation are outside
+the timed intervals.
+
+| Path | Local median (Linux x86-64) |
+|---|---:|
+| In-memory `ready()` query | 4.18 µs |
+| 10 durable reservations, including checkpoint I/O | 2.87 ms |
+
+These measurements cover scheduler and journal overhead only. They exclude
+host dispatch, model turns, review, integration and acceptance time. Use the
+same fixture and filesystem when comparing runtime changes.
+
+For the first end-to-end comparison, run a fixture with independent write
+scopes, a join, and one required independent review. Compare serial execution
+with normal parallel execution before measuring a Hermes profile. Record host
+launch, execution, integration and verification separately. Count reviewer
+dispatches and repeated checks alongside wall time; a run that finishes
+without the required final checks or review is not an accepted run.
+
 ## Real-world workload regression
 
 The 3.0 Kanban dashboard demonstration exceeded 77 minutes without completing. Reconstruct that workload as a pinned end-to-end fixture and treat wall time to acceptance as the primary metric, decomposed into planning overhead, dispatch latency, worker execution, dependency wait, integration, verification and retries. Compare a conventional single agent, Metatron 3.0, optimized Community 4.0 and Hermes profiles using comparable models, requirements and acceptance criteria. A faster run that skips verification does not count; report coverage and NOT-RUN checks explicitly. The microbenchmark above measures helper overhead only and cannot substitute for this suite.

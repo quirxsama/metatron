@@ -80,6 +80,8 @@ mode `0600`.
 metatron validate "$PLAN"
 # Optional: print the normalized v2 plan instead of only validating.
 metatron validate "$PLAN" --emit-v2
+# Optional: show advisory duplicate-work and overlapping-writer findings.
+metatron validate "$PLAN" --governance
 metatron init "$PLAN" --source "$SOURCE" --baseline "$BASELINE" \
   --repo "$WORKTREE" --state "$PRIVATE_DIR" --run-id "$ID"
 metatron status --source "$SOURCE" --baseline "$BASELINE" \
@@ -108,6 +110,47 @@ observer. See the [observer launch contract](crates/metatron-mcp/README.md).
 The observer exposes read-only run status. The CLI and observer do not launch
 workers, enforce write scopes as a sandbox, or make model calls. The operator
 controls any host setup, worker execution and model spend separately.
+
+### Routing preset compilation
+
+`metatron routing compile` compiles an operator-authored routing preset and a validated plan
+into one deterministic execution-policy artifact. It makes no network, host or model call,
+reads no wall clock, and writes nothing unless you name an output file.
+
+```sh
+metatron routing compile --preset "$PRESET" --plan "$PLAN" \
+  [--snapshot "$SNAPSHOT"] [--overrides "$OVERRIDES"] [--out "$POLICY"] [--check]
+```
+
+- `--preset` and `--plan` are required. The preset is strict JSON bounded to 256 KiB; the
+  plan is the same validated v2 plan `validate` accepts.
+- `--snapshot` supplies the host capability/availability observation. A route with
+  capability requirements needs it under the default `require_known` policy; without one the
+  compile refuses because the required facts are unknown.
+- `--overrides` supplies the §3.7 override array separately from the preset. It is merged
+  into the preset document and re-validated, so a conflicting duplicate or an unknown task
+  target is refused with the preset code.
+- `--out` writes the canonical artifact (one JSON object, no trailing whitespace beyond the
+  final newline) to that path. Without `--out`, the artifact is printed on stdout.
+- `--check` validates and prints a short report (`valid`, `policy_digest`, counts and
+  `valid_until_unix_s`) instead of the artifact, and never writes a file.
+
+Exit codes follow the routing contract: `0` success, `2` invalid preset or plan, `3`
+capability, independence or spend refusal, `4` the host probe data is unavailable, and `5`
+unsupported preset/snapshot version or edition. A refusal prints one JSON object on stderr
+with a stable `code`, a bounded `message`, and `task` when the refusal is attributed to a
+plan task:
+
+```json
+{"error":{"code":"routing.spend.cost_tier","message":"…","task":"build"}}
+```
+
+The artifact records `preset_digest`, `plan_digest`, `policy_digest`, optional
+`capability_snapshot_digest` and `override_digest`, and `valid_until_unix_s` (null without a
+snapshot). `valid_until_unix_s` is derived only from the snapshot's `observed_at_unix_s` and
+the TTL classes the compile actually used, so an identical input set always produces
+byte-identical output. `policy_digest` excludes its own field from the hash; re-deriving it
+from the emitted bytes reproduces the recorded value.
 
 ## The Archangels
 

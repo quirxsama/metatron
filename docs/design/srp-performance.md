@@ -564,6 +564,12 @@ it already has a single driver, persist-before-spawn and reconciliation.
 
 ### 5.1 Model
 
+Community 4.1.0 already writes checkpoint v3. Roll out the governor first as a
+report over an existing validated plan, without rejecting previously valid
+plans at validation or replay. A reject-level finding in this first slice is
+advice to fix the plan before dispatch; it is not an admission failure. The
+full admission behavior below requires a separate compatibility decision.
+
 The governor is a pure function over a fully validated plan. It runs in `ValidatedPlan::new`
 after structural validation and graph validation, so existing structural/negative tests keep
 their error precedence. It makes no LLM call and has no mutable state.
