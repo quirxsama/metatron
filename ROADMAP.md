@@ -74,12 +74,12 @@ separate from the comparison below.
 | ID | Depends on | Owner | Deliverable and acceptance | Status |
 |---|---|---|---|---|
 | PROMPT-AUDIT | P2A | METATRON | Audit native/portable dispatch and pin an offline baseline; reproduce missing mandatory fields through the fake host | Delivered at baseline `ccdedb1`; no live turn |
-| PROMPT-0 | PROMPT-AUDIT | MICHAEL → RAPHAEL | Shared six-role and worker contract; truthful capabilities, permission preflight, deterministic mandatory-fit refusal before reserve; portable parity fixtures and native wire checks | Planned |
-| PROMPT-1 | PROMPT-0 | MICHAEL → RAPHAEL | Pure host-neutral prompt compiler with typed layering; native and portable adapters consume equivalent semantics; prove isolation from Routing, state and host effects | Planned |
+| PROMPT-0 | PROMPT-AUDIT | MICHAEL → RAPHAEL | Separate required and optional sections; deterministic optional omission; reject the whole invalid wave before reserve, then allow fresh independent admission; verify effective host permission enforcement | Planned |
+| PROMPT-1 | PROMPT-0 | MICHAEL → RAPHAEL | Pure host-neutral compiler; observable prompt size, version and fingerprint; native/portable parity of required behavior and effective authority; isolate from Routing, state and host effects | Planned |
 | PROMPT-2 | PROMPT-1, P1D | MICHAEL → RAPHAEL | Intent, complexity and repo maturity evaluated separately; advisory direct/reuse/delegate/block recommendations; preserve governor/SRP gates and deduplication | Planned |
 | PROMPT-3 | PROMPT-1 | MICHAEL → RAPHAEL | Evidence-backed role amendments; separate risk preflight from independent review; preserve design/render ownership | Planned |
-| PROMPT-4 | PROMPT-1 | MICHAEL → RAPHAEL | Optional evidence-gated model presentation; generic fallback; mandatory semantic parity; keep unproven variants out of defaults | Planned |
-| PROMPT-5 | PROMPT-2, PROMPT-3, PROMPT-4 | METATRON → RAPHAEL | Owner-approved paired evaluation; independent oracles, matched model/task/tools/state and explicit missing coverage | Planned; also gated on P1P's raw sidecar and the first ledger-bound integration smoke |
+| PROMPT-4 | PROMPT-1 | MICHAEL → RAPHAEL | Optional evidence-gated model presentation; generic fallback; immutable required role behavior and authority; keep unproven variants out of defaults | Planned |
+| PROMPT-5 | PROMPT-2, PROMPT-3, PROMPT-4 | METATRON → RAPHAEL | Owner-approved paired evaluation: optimize independently verified success and observed resource use; match model/task/tools/state and expose missing coverage | Planned; also gated on P1P's raw sidecar and the first ledger-bound integration smoke |
 
 ## Phase 2 run (separate orchestration budget)
 

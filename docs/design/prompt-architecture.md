@@ -1,10 +1,15 @@
 # Prompt architecture enhancement
 
-Status: source audit and proposed implementation plan. Baseline: `ccdedb1`.
+Status: source audit complete; implementation plan approved. Baseline: `ccdedb1`.
 See the [independent roadmap branch](../../ROADMAP.md#prompt-architecture-enhancement).
 “Native” here means the Rust conductor calling the OpenCode adapter; the separately
 installable OpenCode Markdown profiles are another delivery route. “Portable” means the
 skill-led dispatch protocol using the current host's actual worker interface.
+
+**Efficiency, Economy, Reliability, Velocity.** Optimize verified task success while
+minimizing resource use and time to acceptance, subject to all scope, permission and
+independent verification gates. Instruction volume and feature parity with another
+orchestrator are not goals.
 
 ## Audit: what the baseline delivers
 
@@ -33,7 +38,9 @@ The public metadata for [Oh My OpenAgent](https://github.com/code-yeongyu/oh-my-
 was used only to identify the reference. The design below is grounded in Metatron's
 existing contracts and ordinary engineering ideas (separation of concerns, bounded
 context, evidence-based evaluation). Do not use that project's code, prompts, distinctive
-structure, or close paraphrases as implementation inputs.
+structure, or close paraphrases as implementation inputs. Add original improvements
+only where they address a demonstrated Metatron need; do not use OmO feature parity as
+a roadmap or acceptance criterion.
 
 ## PROMPT-0: make the delivered contract complete
 
@@ -53,13 +60,27 @@ Preflight may read a trusted capability snapshot; it may not create or prompt se
 Report a typed failure for a missing requirement, an unknown required capability, an
 unverified permission boundary, or a mandatory payload over budget. Include task and
 requirement identifiers and sizes, without dumping prompt/context into telemetry.
+
+Represent the required contract and the optional context as separate typed inputs before
+rendering. Budget the complete required rendering first, including mandatory framing.
 If the required part alone exceeds the current 8 KiB transport cap or a lower proven
 limit, fail the wave before any reservation or host effect. Where there is an additional
 verified model-context limit, account for known framing and output headroom separately
 from UTF-8 bytes; do not label bytes as tokens. If a required bound cannot be established,
-refuse rather than invent it. No mandatory content can be dropped, even at a line or
-section boundary. Optional context may be omitted as whole sections in a documented
-stable order, with explicit omission identifiers.
+refuse rather than invent it. Required sections cannot be shortened, dropped or moved
+into the optional collection. Rank optional sections by a compiler-owned priority and
+stable section ID; walk that order once and include a whole section only if it still
+fits. Include its framing in the fit check. Report each omitted section ID; input order
+and model preference do not break ties.
+
+One invalid task rejects the entire proposed wave before reservation; no prefix is
+dispatched. For a task-local refusal, the conductor may use normal admission to build a
+new wave from independently ready tasks that do not depend on the refused work.
+Revalidate against the current authoritative snapshot, including conflicts, capacity,
+budget, approval and verification gates, then preflight the new wave in full. Never
+silently dispatch a filtered prefix of the rejected wave or treat this as a retry. A
+host-wide or run-wide refusal still blocks the replacement if it applies, and an empty
+replacement does not dispatch.
 
 The adapter supplies a run/host/config-bound capability snapshot with source and scope,
 distinguishing supported, unsupported and unknown. Discovery proves what was advertised;
@@ -68,6 +89,15 @@ confinement. Use host controls to enforce required permissions and P2B's existin
 worktree/scope checks for their own guarantees. Prompt text and post-hoc inspection do
 not substitute for a required restriction. If a portable host can deliver the content but
 cannot enforce a required permission, surface the limitation and block that dispatch.
+Verify permission behavior in a disposable fixture on each supported host path. Pin the
+host version, adapter, effective permission configuration and worker directory policy.
+Use a permitted operation as a positive control and attempt prohibited operations for
+each required boundary with harmless fixtures, including out-of-scope writes and
+delegation where forbidden. Require an observed denial and independently check that no
+forbidden file change, child session, or other side effect occurred. A worker that simply
+does not attempt the operation is not enforcement evidence. Fake transport, discovery,
+wire acceptance and a model's own report cannot establish that evidence. Do not reuse
+it for a different effective configuration unless applicability has been verified.
 If a capability changes after preflight or the created session cannot be confirmed to
 meet the prepared requirements, stop before prompt submission and use the existing
 reservation/ambiguity and reconciliation path for any already committed prefix.
@@ -77,11 +107,15 @@ reservation/ambiguity and reconciliation path for any already committed prefix.
 `types.rs`, `wire.rs`, `client.rs` and `tests/conductor.rs`. Validate portable
 `metatron/SKILL.md`, `metatron/references/agent-dispatch.md` and adapter packaging against
 the same six fixtures. Cover the reproducer as a pre-reservation refusal with unchanged
-checkpoint and no create/submit calls; cover exact boundary and multibyte cases,
-missing installed roles/skills, unavailable tools, unproven permission precedence,
-and no-write/doc-only contracts. Expected host/role capability omissions must be
-visible. Version-pinned live enforcement remains an integration-smoke check, gated
-separately from fake transport and portable contract parity.
+checkpoint and no create/submit calls. Prove a freshly admitted independent wave can
+dispatch without the refused task or its dependents; test that a shared restriction
+still prevents dispatch. Cover exact boundary and multibyte cases, stable optional
+omissions, missing installed roles/skills, unavailable tools, unproven permission
+precedence and no-write/doc-only contracts. Expected host/role capability omissions
+must be visible. Establish version-pinned enforcement evidence before submitting a
+live worker prompt that relies on it. Prefer model-free probes; any paid turn remains
+subject to the existing smoke approval. Report real host evidence separately from
+fake transport and offline contract fixtures.
 
 ## PROMPT-1: pure host-neutral compiler
 
@@ -103,20 +137,39 @@ must not claim byte parity or the same mechanical guarantees.
 | Evidence and Handoff | Required evidence and handoff fields, distinct observed results and not-run checks, artifact references and blockers. A worker report remains a claim until verified through the existing path. |
 
 The compiler takes explicit validated inputs and byte limits, and returns either a
-versioned compiled result (prompt text, required semantic fields and recorded optional
-omissions) or a typed refusal. No network, clock, filesystem reads or model calls.
+versioned compiled result (prompt text, required semantic fields, optional omissions
+and prompt metadata) or a typed refusal. No network, clock, filesystem reads or model
+calls.
 Canonicalize unordered inputs, preserve semantically ordered fields and structure or
 escape free text so it cannot become a policy field. Constitution and Role Contract
 cannot be amended by model formatting, skills, project context or user task strings.
 Validate typed conflicts or withhold contradictory optional text; arbitrary prose is not
 an enforcement layer. Same canonical input and compiler version produce identical bytes.
-Cross-host comparison checks semantic fields and explicitly declared enforcement
-coverage, not identical adapter framing.
+
+Expose prompt contract/renderer version, rendered UTF-8 byte count and a domain-separated
+SHA-256 fingerprint of the exact rendered bytes. For native submission the metadata
+must describe the reused, prepared payload. Host-added content is outside that digest;
+never present it as a fingerprint of the model's full input. Expose the metadata in
+the conductor's bounded dispatch diagnostics, associated with task/attempt when
+applicable, including when sidecar writes are unavailable. If persisted to the
+[telemetry sidecar](telemetry.md), use an explicitly versioned observation and preserve
+reader compatibility; do not extend v1 silently. No raw prompt, source, secrets or
+host output appear in default diagnostics or telemetry. Metadata grants no authority
+and is not a substitute for delivery or enforcement evidence.
+
+Measure native/portable parity against the same six role fixtures: required behavior,
+evidence and handoff, allowed operations, and denied actions with no forbidden effects.
+Compare outcomes and effective authority using independent observations at each host's
+worker boundary; render similarity is only a composition check. Distinguish an offline
+contract check from verified host parity. If either path lacks evidence for a required
+behavior or restriction, mark it unverified; a known mismatch fails parity.
 
 **Acceptance.** All six roles through both render paths; deterministic output across
 runs, shuffled unordered inputs, required/optional collision cases, and non-elevation
-of embedded instructions. No changes to checkpoint v3, ledger event layout, Recovery
-Fence, reserve-before-effect, routing policy authority or model call count.
+of embedded instructions. Verify that the reported byte count and fingerprint describe
+the submitted payload and that changing rendered bytes or version is observable without
+logging the body. No changes to checkpoint v3, ledger event layout, Recovery Fence,
+reserve-before-effect, routing policy authority or model call count.
 
 Verify PROMPT-0 and PROMPT-1 offline with the host and core package tests respectively,
 then the workspace compatibility gates:
@@ -173,8 +226,9 @@ and applicable host/prompt contract version, the presentation difference and a
 pre-registered testable claim. Unknown, unmatched or stale evidence uses generic
 rendering. Candidate variants are opt-in in the evaluation harness only; defaults
 change only after paired evidence supports them. Do not encode family stereotypes,
-change selected skills/permissions/checks, or select a model. Test exact identity
-matching, unknown/stale fallback and equality of mandatory fields for every variant.
+change mandatory role behavior, responsibilities or restrictions, change selected
+skills/permissions/checks, or select a model. Test exact identity matching, unknown/stale
+fallback and preservation of the required role behavior and authority for every variant.
 
 ## PROMPT-5: paired prompt evaluation
 
@@ -206,3 +260,8 @@ observable raw counters to the analysis harness. Do not log prompts, protected
 repository content, tool output or secrets in default telemetry. Derived metrics,
 including CVO, stay outside the core. Prompt length has no score. A skipped hard gate,
 unverified success, or increased false completion cannot count as an improvement.
+Set the verified-success floor and acceptable resource trade-offs before running pairs.
+Compare verified outcomes alongside observed tokens, spend (with provenance), unnecessary
+calls and time to acceptance. Prefer lower verified resource use at comparable success,
+or higher verified success within the agreed resource limits; report unresolved
+trade-offs and unknown observations rather than folding them into an invented score.
