@@ -206,7 +206,7 @@ use metatron_core::{
         AttemptId, EventKind, RouteBinding, Run, TaskState, TrustedAction, WorkerExit,
         WorkerIdentity,
     },
-    plan::{Role, Task, ValidatedPlan},
+    plan::ValidatedPlan,
     routing::{
         profile::ResolvedProfile,
         swarm::{self, Held},
@@ -238,7 +238,7 @@ pub const CODE_ROUTE: &str = "routing.dispatch.route";
 pub const CODE_PROMPT: &str = "prompt.dispatch.too_large";
 
 /// The largest prompt this module will submit, in UTF-8 bytes.
-pub const MAX_PROMPT_BYTES: usize = 8 * 1024;
+pub use metatron_core::prompt::MAX_PROMPT_BYTES;
 
 /// The model id sent at create time.
 ///
@@ -303,6 +303,8 @@ pub struct ReservedTask {
     pub session: SessionId,
     /// The size of the admitted prompt, in UTF-8 bytes.
     pub prompt_bytes: usize,
+    /// Version, byte count and fingerprint of the exact submitted prompt.
+    pub prompt_metadata: metatron_core::prompt::PromptMetadata,
     /// The route this task was dispatched on. `None` for an unrouted wave.
     pub route: Option<RouteDispatch>,
 }
@@ -922,7 +924,12 @@ fn dispatch_wave_inner(
                 .iter()
                 .find(|task| task.id == *task_id)
                 .expect("admission only returns ids it found in the plan");
-            build_prompt(task).map(|text| (task_id, Prompt::text(text)))
+            metatron_core::prompt::compile(&run_id, task, &plan.plan().approvals)
+                .map(|(text, metadata)| (task_id, Prompt::text(text), metadata))
+                .map_err(|error| DispatchError::PromptTooLarge {
+                    task: task_id.clone(),
+                    bytes: error.bytes,
+                })
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut revision = revision;
@@ -937,7 +944,7 @@ fn dispatch_wave_inner(
         },
     );
 
-    for (task_id, prompt) in prepared {
+    for (task_id, prompt, prompt_metadata) in prepared {
         // The pre-check above proves every admitted task has a binding when the
         // wave is routed.
         let route = routes.map(|routes| {
@@ -1099,6 +1106,7 @@ fn dispatch_wave_inner(
             task: task_id.clone(),
             session,
             prompt_bytes: prompt.text.len(),
+            prompt_metadata,
             route: route_dispatch,
         });
     }
@@ -1463,123 +1471,4 @@ fn session_spec(session: &SessionId, worktree: &str, model: ModelRef, task: &str
     );
     spec.title = Some(format!("metatron: {task}"));
     spec
-}
-
-/// The role's plan wire value.
-///
-/// Mirrors the plan's own `UPPERCASE` serialization so the prompt names the role
-/// exactly as the plan does.
-fn role_name(role: Role) -> &'static str {
-    match role {
-        Role::Scout => "SCOUT",
-        Role::Visionary => "VISIONARY",
-        Role::Architect => "ARCHITECT",
-        Role::Forge => "FORGE",
-        Role::Oracle => "ORACLE",
-        Role::Sentinel => "SENTINEL",
-    }
-}
-
-/// The prompt for one task: bounded and derived from the task alone.
-fn build_prompt(task: &Task) -> Result<String, DispatchError> {
-    let mut prompt = format!(
-        "task: {}\nrole: {}\ngoal: {}\n\n\
-         Scope: write only inside the declared write scopes listed below. A write, rename,\n\
-         delete or generated artifact outside them is a scope violation: stop and report it\n\
-         instead of making the change, and do not widen a scope yourself.\n\n\
-         Report: when the turn ends, report every check you ran with its exact command and\n\
-         its outcome, and every path you changed. Run the checks declared below.\n\
-         Do not claim a check you did not run.\n\n",
-        task.id,
-        role_name(task.role),
-        task.goal,
-    );
-    if task.writes.is_empty() {
-        prompt.push_str("write scopes: none declared, so this task may not write anything.");
-    } else {
-        prompt.push_str("write scopes:");
-        for write in &task.writes {
-            prompt.push_str("\n- ");
-            prompt.push_str(write);
-        }
-    }
-    prompt.push_str("\n\nchecks:");
-    for check in &task.checks {
-        prompt.push_str("\n- ");
-        prompt.push_str(check);
-    }
-    if prompt.len() > MAX_PROMPT_BYTES {
-        return Err(DispatchError::PromptTooLarge {
-            task: task.id.clone(),
-            bytes: prompt.len(),
-        });
-    }
-    Ok(prompt)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn task(id: &str, writes: &[&str], checks: &[&str]) -> Task {
-        Task {
-            id: id.into(),
-            role: Role::Forge,
-            archangel: metatron_core::plan::Archangel::Michael,
-            goal: format!("goal for {id}"),
-            non_goals: Vec::new(),
-            depends_on: Vec::new(),
-            reads: Vec::new(),
-            writes: writes.iter().map(|write| (*write).to_owned()).collect(),
-            checks: checks.iter().map(|check| (*check).to_owned()).collect(),
-            skills: Vec::new(),
-            approvals: Vec::new(),
-            stop_conditions: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn a_prompt_names_the_task_its_scopes_and_its_checks() {
-        let text = build_prompt(&task("a", &["src/alpha.rs"], &["cargo test"])).unwrap();
-        for expected in [
-            "task: a",
-            "role: FORGE",
-            "goal for a",
-            "- src/alpha.rs",
-            "- cargo test",
-            "scope violation",
-            "Do not claim a check you did not run",
-        ] {
-            assert!(text.contains(expected), "missing {expected:?} in {text}");
-        }
-        assert!(text.len() <= MAX_PROMPT_BYTES);
-    }
-
-    #[test]
-    fn a_prompt_without_write_scopes_says_nothing_may_be_written() {
-        let text = build_prompt(&task("a", &[], &["cargo test"])).unwrap();
-        assert!(text.contains("none declared"), "{text}");
-        assert!(!text.contains("write scopes:\n-"), "{text}");
-    }
-
-    #[test]
-    fn the_cap_counts_complete_utf8_bytes() {
-        let mut input = task("a", &[], &["cargo test"]);
-        let room = MAX_PROMPT_BYTES - build_prompt(&input).unwrap().len();
-        input.goal.push_str(&"x".repeat(room - "ş".len()));
-        input.goal.push('ş');
-        assert_eq!(build_prompt(&input).unwrap().len(), MAX_PROMPT_BYTES);
-        input.goal.push('ş');
-        assert!(matches!(
-            build_prompt(&input),
-            Err(DispatchError::PromptTooLarge { bytes, .. }) if bytes == MAX_PROMPT_BYTES + 2
-        ));
-    }
-
-    #[test]
-    fn the_same_task_always_builds_the_same_prompt() {
-        let first = build_prompt(&task("a", &["src/a.rs", "src/b.rs"], &["cargo test"])).unwrap();
-        let second = build_prompt(&task("a", &["src/a.rs", "src/b.rs"], &["cargo test"])).unwrap();
-        assert_eq!(first, second);
-    }
 }

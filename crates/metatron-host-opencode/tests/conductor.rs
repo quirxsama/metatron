@@ -518,6 +518,14 @@ fn a_two_task_wave_reserves_both_and_creates_two_sessions() {
         );
         assert_eq!(prompts[index].0, expected);
         assert_eq!(reserved.prompt_bytes, prompts[index].1.len());
+        let (compiled, metadata) = metatron_core::prompt::compile(
+            RUN_ID,
+            &plan.plan().tasks[index],
+            &plan.plan().approvals,
+        )
+        .unwrap();
+        assert_eq!(prompts[index].1, compiled);
+        assert_eq!(reserved.prompt_metadata, metadata);
         assert!(reserved.prompt_bytes <= MAX_PROMPT_BYTES);
         assert!(
             reserved.route.is_none(),
@@ -527,14 +535,14 @@ fn a_two_task_wave_reserves_both_and_creates_two_sessions() {
 
     let text = &prompts[0].1;
     for expected in [
-        "task: a",
-        "role: FORGE",
+        "\"id\":\"a\"",
+        "\"role\":\"FORGE\"",
+        "# FORGE",
         "implement the alpha slice",
-        "write only inside the declared write scopes",
-        "- src/alpha.rs",
-        "scope violation",
-        "- cargo test -p alpha",
-        "Do not claim a check you did not run",
+        "\"writes\":[\"src/alpha.rs\"]",
+        "\"reads\":[\"src/shared.rs\"]",
+        "\"checks\":[\"cargo test -p alpha\"]",
+        "## Standard handoff JSON",
     ] {
         assert!(text.contains(expected), "missing {expected:?} in: {text}");
     }
