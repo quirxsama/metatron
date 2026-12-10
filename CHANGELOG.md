@@ -1,5 +1,56 @@
 # Changelog
 
+## 4.0.0 — Community budget journal and stable entry point
+
+First stable Community release of the Rust workspace. It keeps the 4.0.0-alpha.1 commands and
+adds the shared journal the private Pro edition reads. It ships no Pro capability: `budget` and
+`memory` commands exist only in the private tree.
+
+- **Checkpoint version 3.** The budget journal lives in the checkpoint, so the schema moved from
+  version 1 to version 3 in one step. `Run::restore`, `ArchivedRun::replay_readonly` and
+  `Runtime::snapshot` accept exactly version 3 and refuse any other version before replaying
+  any event, normally with `unsupported lifecycle checkpoint version` (a file that does not
+  decode as a checkpoint fails earlier as `checkpoint_unavailable`); the internal replay behind
+  every writer applies the same fence. There is no migration and no downgrade; a run
+  created with `4.0.0-alpha.1` is refused and must be recreated with `init`. The alpha wrote
+  version 1, so no journal is left half-migrated: an alpha state directory must be emptied
+  before `init` creates a version 3 run in its place.
+- **Budget journal in the core.** `approve_budget` freezes a whole ceiling on the first approval
+  (cost micros, input tokens, output tokens, currency and an unknown-attempt cap); later
+  approvals that differ are refused. `record_budget` writes cumulative figures per attempt that
+  may only rise or fill an unknown dimension. `budget_status` reports `recorded`, `estimated` and
+  `unknown_attempts` separately and never merges them. `reserve` refuses with
+  `budget_exhausted` when recorded plus estimated figures exceed a ceiling dimension or when the
+  unknown cap is reached. An attempt that closes without a record stops holding its estimate and
+  counts as an unknown close, so a retry can proceed.
+- **Bounded journal.** At most 16 approvals per run, 6 record events per attempt, and actor and
+  evidence shorter than 96 bytes. A first approval that cannot be financed inside the checkpoint
+  is refused with `Store(TooLarge)` rather than freezing a partial ceiling.
+- **Reserved capacity.** Budget and reconciliation writes hold their own credit inside the 1 MiB
+  checkpoint, so a run at its ceiling can still write the records that clear it. A run admits ten
+  attempts without a frozen ceiling and nine with one. After an unusually deep crash sequence a
+  second reconciliation may be refused, but `Terminal`, `SettleFailure` and `Control(Cancel)`
+  still commit and the recorded figures survive.
+- **Archived journal reads.** `ArchivedRun::replay_readonly` rebuilds a run from a checkpoint
+  without a live checkout, refuses a supplied observation rather than ignoring it, and cannot
+  dispatch or reserve.
+- **CLI as a library.** `crates/metatron-cli` exposes `metatron_cli::run(args) -> ExitCode`;
+  `main.rs` is a thin wrapper. Command output, error codes and exit codes are unchanged.
+- **Documentation.** `ARCHITECTURE.md` records that budget figures are operator-declared and that
+  host settlement is still unimplemented; `docs/design/srp-performance.md` marks its version
+  plan as future design; `README.md` states the worktree capacity and the frozen-ceiling
+  admission boundary.
+
+Not verified by this release:
+
+- The declared floors are not exercised: Rust 1.89 (provisional dependency resolution floor,
+  verified on 1.99.1) and Python 3.9 (verified on 3.14.10).
+- Non-Linux hosts: the CLI is Linux-only and invokes `/usr/bin/git`; macOS, Windows and other
+  installers are unexercised.
+- Unattended worker effects: no worker, host mutation or model turn is qualified.
+- `cargo install` without `--offline` is unproven.
+- No cost figure is measured by this release. Every recorded number is operator-supplied.
+
 ## 4.0.0-alpha.1 — Community entry point
 
 Community alpha for the Linux source install. This is not a stable release and ships no Pro

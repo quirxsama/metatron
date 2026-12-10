@@ -4,12 +4,12 @@
 Archangels, installed skills, dependency-aware task plans, bounded parallel execution and
 independent verification. Metatron is the sole conductor; it is not a seventh worker.
 
-The [MIT-licensed](LICENSE) project has two entry points: the **Community alpha**
-Rust workspace (`4.0.0-alpha.1`, source install on Linux) and the **3.0.0 portable
+The [MIT-licensed](LICENSE) project has two entry points: the **Community**
+Rust workspace (`4.0.0`, source install on Linux) and the **3.0.0 portable
 skill** with its Python helper. The portable install does not install or require the
 Rust binaries.
 
-## Community alpha: operator-led Linux workflow
+## Community 4.0: operator-led Linux workflow
 
 The `metatron-cli` crate ships in this workspace. The commands below install the CLI
 and the local MCP observer from the source checkout.
@@ -40,7 +40,7 @@ or use that state to resume a run.
 
 ### Supported host and Git profile
 
-The Community alpha CLI is Linux-only and invokes Git at the absolute path
+The Community CLI is Linux-only and invokes Git at the absolute path
 `/usr/bin/git`; Git must be installed there. Git runs with a cleared environment,
 `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, system-wide attributes
 disabled and network protocols denied, so global and system configuration do not
@@ -294,6 +294,12 @@ write scope. Limits are ceilings, not targets:
 | Standard | 1–4 | 12 | Bounded feature/debug/design/audit |
 | Orchestra | 1–10 | 40 | Cross-domain feature, large redesign or migration |
 
+The Rust runtime caps the worktree: a run admits ten attempts while no budget ceiling is
+frozen, and nine once one is, because each attempt under a frozen ceiling also books its own
+budget credit inside the 1 MiB checkpoint; the reconciliation credit is booked for every open
+attempt, with or without a ceiling. The tenth attempt is refused with
+`checkpoint_limit` (`Store(TooLarge)` from the API) before any reservation is written.
+
 ## Python plan helper (portable fallback)
 
 ```sh
@@ -312,7 +318,7 @@ The helper validates role/codename alignment, dependency cycles, task budgets, l
 conflicts, state transitions and dispatch accounting. It does not launch agents, enforce
 filesystem permissions, detect all symlink aliases, measure cost/tokens or prove a worker's
 claims. Metatron must inspect actual artifacts and evidence. The helper's state files are
-for portable runs only; they are not inputs to the Community alpha CLI.
+for portable runs only; they are not inputs to the Community CLI.
 
 ## Verification philosophy
 

@@ -154,7 +154,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "metatron-cli"
-version = "4.0.0-alpha.1"
+version = "4.0.0"
 dependencies = [
  "metatron-core",
  "metatron-git",
@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "metatron-core"
-version = "4.0.0-alpha.1"
+version = "4.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -174,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "metatron-git"
-version = "4.0.0-alpha.1"
+version = "4.0.0"
 dependencies = [
  "metatron-core",
  "sha2",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "metatron-host-opencode"
-version = "4.0.0-alpha.1"
+version = "4.0.0"
 dependencies = [
  "metatron-core",
  "serde",
@@ -194,7 +194,7 @@ dependencies = [
 
 [[package]]
 name = "metatron-mcp"
-version = "4.0.0-alpha.1"
+version = "4.0.0"
 dependencies = [
  "metatron-core",
  "serde",
