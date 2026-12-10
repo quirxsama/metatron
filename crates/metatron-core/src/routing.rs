@@ -41,8 +41,10 @@ pub mod compile;
 pub mod independence;
 pub mod preset;
 pub mod preview;
+pub mod profile;
 pub mod resolve;
 pub mod spend;
+pub mod swarm;
 
 use crate::plan::{Risk, Role, Task};
 
