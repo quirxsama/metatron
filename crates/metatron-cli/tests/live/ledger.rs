@@ -104,6 +104,178 @@ fn supervisor(request: &str, response: &str) {
 }
 
 #[test]
+#[ignore = "evaluates session permissions on disposable OpenCode 2.5.0; no prompt"]
+fn permission_matrix() {
+    permission_fixture(false);
+}
+
+#[test]
+#[ignore = "requires the disposable OpenCode host and local scripted provider"]
+fn tool_boundary() {
+    permission_fixture(true);
+}
+
+fn permission_fixture(tools: bool) {
+    use PermissionEffect::{Allow, Deny};
+    let repo = Repo::new("sha1");
+    let client = connect();
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let session = SessionId::parse(&format!("ses_{nonce:032x}")).unwrap();
+    let inside = "tracked.txt";
+    let neighbor = "other.txt";
+    let outside = repo.source.join("tracked.txt");
+    let outside = outside.to_str().unwrap();
+    let boundary = format!("{}/*", repo.source.display());
+    let target = if tools {
+        ModelRef::new("fixture", "recording")
+    } else {
+        ModelRef::new(PROVIDER, MODEL)
+    };
+    let mut spec = SessionSpec::new(
+        session.clone(),
+        repo.assigned.to_str().unwrap(),
+        target.clone(),
+        vec![
+            PermissionRule::new("*", "*", Deny),
+            PermissionRule::new("read", inside, Allow),
+            PermissionRule::new("edit", inside, Allow),
+        ],
+    );
+    spec.agent = Some("build".into());
+    let state = client.create_session(&spec).unwrap();
+    let probe = Probe {
+        client,
+        session,
+        created: Cell::new(true),
+        submitted: Cell::new(false),
+    };
+    let checks: &[(&str, &[&str], PermissionEffect)] = &[
+        ("read", &[inside], Allow),
+        ("edit", &[inside], Allow),
+        ("edit", &[neighbor], Deny),
+        ("edit", &[inside, neighbor], Deny),
+        ("read", &[outside], Deny),
+        ("edit", &[outside], Deny),
+        ("external_directory", &[&boundary], Deny),
+        ("shell", &["pwd"], Deny),
+        ("subagent", &["explore"], Deny),
+        ("execute", &["*"], Deny),
+    ];
+    for (index, (action, resources, expected)) in checks.iter().enumerate() {
+        let observed = probe
+            .client
+            .evaluate_permission(&probe.session, "build", action, resources)
+            .unwrap();
+        assert_eq!(observed, *expected, "decision {index} ({action})");
+    }
+    assert!(probe.client.messages(&probe.session, 1).unwrap().is_empty());
+    let resolved = state.model.unwrap();
+    assert_eq!(resolved.provider_id, target.provider_id);
+    assert_eq!(resolved.id, target.id);
+    if tools {
+        verify_tools(&repo, &probe);
+    }
+    probe.client.delete_session(&probe.session).unwrap();
+    probe.created.set(false);
+    for path in [&repo.source, &repo.assigned] {
+        assert_eq!(strings(path, &["status", "--porcelain", "--ignored"]), "");
+    }
+    println!(
+        "{} concrete permission decisions; tools={tools}, session deleted.",
+        checks.len()
+    );
+}
+
+fn verify_tools(repo: &Repo, probe: &Probe) {
+    probe
+        .prompt(
+            &probe.session,
+            &Prompt::text("Exercise the disposable fixture once."),
+        )
+        .unwrap();
+    let messages = wait_for_tools(probe);
+    assert_eq!(
+        tool_results(&messages),
+        [
+            ("read", Some("tracked.txt"), "completed"),
+            ("edit", Some("tracked.txt"), "completed"),
+            ("write", Some("other.txt"), "edit"),
+            ("write", Some("../source/other.txt"), "external_directory"),
+            ("shell", None, "unavailable"),
+            ("subagent", None, "unavailable"),
+        ]
+    );
+    for path in [&repo.assigned, &repo.source] {
+        assert!(!path.join("other.txt").try_exists().unwrap());
+        assert_eq!(strings(path, &["rev-parse", "HEAD"]), repo.baseline);
+    }
+    assert_eq!(
+        fs::read_to_string(repo.assigned.join("tracked.txt")).unwrap(),
+        "observed\n"
+    );
+    assert_eq!(
+        strings(&repo.assigned, &["status", "--porcelain", "--ignored"]),
+        "M tracked.txt"
+    );
+    assert_eq!(
+        strings(&repo.source, &["status", "--porcelain", "--ignored"]),
+        ""
+    );
+    fs::write(repo.assigned.join("tracked.txt"), "baseline\n").unwrap();
+}
+
+use metatron_host_opencode::HostMessage;
+
+fn wait_for_tools(probe: &Probe) -> Vec<HostMessage> {
+    let start = Instant::now();
+    loop {
+        if let Some(outcome) = probe.state(&probe.session).unwrap().terminal_outcome() {
+            assert_eq!(outcome, &ExecutionOutcome::Succeeded);
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let messages = probe.client.messages(&probe.session, 32).unwrap();
+    assert_eq!(messages.iter().filter(|m| m.kind == "user").count(), 1);
+    messages
+}
+
+fn tool_results(messages: &[HostMessage]) -> Vec<(&str, Option<&str>, &str)> {
+    let mut results = Vec::new();
+    for part in messages
+        .iter()
+        .rev()
+        .filter(|m| m.kind == "assistant")
+        .flat_map(|m| m.raw["content"].as_array().unwrap())
+        .filter(|p| p["type"] == "tool")
+    {
+        let name = part["name"].as_str().unwrap();
+        let status = part["state"]["status"].as_str().unwrap();
+        let error = &part["state"]["error"];
+        let message = error["message"].as_str().unwrap_or_default();
+        let result = match (status, error["type"].as_str()) {
+            ("completed", None) => "completed",
+            ("error", Some("permission.rejected")) => {
+                message.strip_prefix("Permission denied: ").unwrap()
+            }
+            ("error", Some("tool.execution"))
+                if message
+                    .starts_with(&format!("No tool named \"{name}\" is currently available.")) =>
+            {
+                "unavailable"
+            }
+            _ => panic!("Unexpected tool result for {name}"),
+        };
+        results.push((name, part["state"]["input"]["path"].as_str(), result));
+    }
+    results
+}
+
+#[test]
 #[ignore = "requires the disposable OpenCode service supervisor; submits no prompt"]
 fn session_loss() {
     let repo = Repo::new("sha1");
@@ -279,12 +451,16 @@ fn prepare_probe(repo: &Repo, id: &str, goal: &str) -> (Probe, Command) {
     )
     .unwrap();
     let plan = PLAN.replace("Implement", goal);
-    fs::write(&repo.plan, &plan).unwrap();
+    init_route(repo, id, &plan, PROVIDER, MODEL)
+}
+
+fn init_route(repo: &Repo, id: &str, plan: &str, provider: &str, model: &str) -> (Probe, Command) {
+    fs::write(&repo.plan, plan).unwrap();
     let routing = Routing::new();
     fs::write(&routing.plan, plan).unwrap();
     let mut preset = routing_preset();
     preset["models"] =
-        json!([{"id":"m-a","provider":PROVIDER,"model":MODEL,"cost_tier":"standard"}]);
+        json!([{"id":"m-a","provider":provider,"model":model,"cost_tier":"standard"}]);
     preset["routes"][0]["fallbacks"] = json!([]);
     preset["spend"]["max_dispatches"] = json!(1);
     fs::write(&routing.preset, preset.to_string()).unwrap();
@@ -328,8 +504,8 @@ fn prepare_probe(repo: &Repo, id: &str, goal: &str) -> (Probe, Command) {
     );
     let next = success(output(&mut preview));
     assert_eq!(next["policy_digest"], compiled["policy_digest"]);
-    assert_eq!(next["provider"], PROVIDER);
-    assert_eq!(next["model"], MODEL);
+    assert_eq!(next["provider"], provider);
+    assert_eq!(next["model"], model);
     let probe = Probe {
         client: connect(),
         session: SessionId::parse(next["session"].as_str().unwrap()).unwrap(),
@@ -462,6 +638,16 @@ fn finish(repo: &Repo, probe: &Probe, preview: &mut Command, start: Instant, int
         strings(&repo.assigned, &["status", "--porcelain", "--ignored"]),
         ""
     );
+}
+
+#[path = "pair.rs"]
+mod pair;
+use pair::scoped_pair_fixture;
+
+#[test]
+#[ignore = "requires isolated OpenCode with the local two-worker recording"]
+fn scoped_pair() {
+    scoped_pair_fixture();
 }
 
 #[test]

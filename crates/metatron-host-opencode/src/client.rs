@@ -10,8 +10,8 @@ use crate::error::HostError;
 use crate::sse::{EventStream, stream_session};
 use crate::transport::{ConnectOptions, Transport};
 use crate::types::{
-    Admission, HostInfo, HostMessage, InterruptAck, ModelRef, Prompt, SessionId, SessionSpec,
-    SessionState,
+    Admission, HostInfo, HostMessage, InterruptAck, ModelRef, PermissionEffect, Prompt, SessionId,
+    SessionSpec, SessionState,
 };
 use crate::wire::{
     WireAdmission, WireCreate, WireInfo, WireInterrupt, WirePrompt, WireSession, WireSetModel,
@@ -108,6 +108,49 @@ impl OpenCodeHost {
             ));
         }
         Ok(state)
+    }
+
+    /// Evaluate one concrete action on an existing session. `Ask` can create
+    /// a pending request; this method never answers or saves an approval.
+    /// A decision is not evidence that a tool actually enforced the rule.
+    pub fn evaluate_permission(
+        &self,
+        session: &SessionId,
+        agent: &str,
+        action: &str,
+        resources: &[&str],
+    ) -> Result<PermissionEffect, HostError> {
+        #[derive(serde::Deserialize)]
+        struct Decision {
+            id: String,
+            effect: String,
+        }
+
+        if agent.trim().is_empty()
+            || action.trim().is_empty()
+            || resources.is_empty()
+            || resources.iter().any(|r| r.trim().is_empty())
+        {
+            return Err(HostError::InvalidInput("permission target is missing"));
+        }
+        let path = format!("{}/permission", session_path(session));
+        let body = encode(
+            &serde_json::json!({
+                "agent": agent, "action": action, "resources": resources
+            }),
+            "permission",
+        )?;
+        let bytes = self.transport.post(&path, Some(&body))?;
+        let decision: Decision = parse_data(&bytes, "permission")?;
+        if decision.id.trim().is_empty() {
+            return Err(HostError::protocol("invalid permission decision ID"));
+        }
+        match decision.effect.as_str() {
+            "allow" => Ok(PermissionEffect::Allow),
+            "deny" => Ok(PermissionEffect::Deny),
+            "ask" => Ok(PermissionEffect::Ask),
+            _ => Err(HostError::protocol("unknown permission effect")),
+        }
     }
 
     /// Switch the session model. Routing is session-scoped; a prompt has no
@@ -686,6 +729,43 @@ mod tests {
         assert_eq!(
             server.request(1).path(),
             format!("/api/session/{}/message?limit=5", session())
+        );
+    }
+
+    #[test]
+    fn permission_decisions_are_agent_and_resource_specific_and_never_approve_ask() {
+        use crate::types::PermissionEffect::{Allow, Ask, Deny};
+        let server = FakeServer::start(vec![
+            info_reply(),
+            Reply::json(r#"{"data":{"id":"opaque_a","effect":"allow"}}"#),
+            Reply::json(r#"{"data":{"id":"per_b","effect":"deny"}}"#),
+            Reply::json(r#"{"data":{"id":"per_c","effect":"ask"}}"#),
+            Reply::json(r#"{"data":{"id":"per_d","effect":"maybe"}}"#),
+            Reply::json(r#"{"data":{"effect":"allow"}}"#),
+            Reply::json(r#"{"data":{"id":" ","effect":"allow"}}"#),
+        ]);
+        let host = host(&server);
+        let check =
+            |resources: &[&str]| host.evaluate_permission(&session(), "build", "edit", resources);
+        assert!(matches!(check(&[]), Err(HostError::InvalidInput(_))));
+        assert!(matches!(check(&[" "]), Err(HostError::InvalidInput(_))));
+        assert_eq!(check(&["src/a"]).unwrap(), Allow);
+        assert_eq!(check(&["src/a", "src/b"]).unwrap(), Deny);
+        assert_eq!(check(&["src/c"]).unwrap(), Ask);
+        assert!(matches!(check(&["src/d"]), Err(HostError::Protocol { .. })));
+        assert!(matches!(check(&["src/e"]), Err(HostError::Protocol { .. })));
+        assert!(matches!(check(&["src/f"]), Err(HostError::Protocol { .. })));
+        let request = server.request(2);
+        assert_eq!(request.method(), "POST");
+        assert_eq!(
+            request.path(),
+            format!("/api/session/{}/permission", session())
+        );
+        assert_eq!(
+            request.json(),
+            json!({
+                "agent":"build","action":"edit","resources":["src/a","src/b"]
+            })
         );
     }
 

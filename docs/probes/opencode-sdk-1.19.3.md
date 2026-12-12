@@ -347,3 +347,43 @@ contents were unchanged. A persisted busy timestamp proves neither ongoing
 execution nor eventual completion. The long-lived `reconcile` API still
 allows a controller to take over supervision; the short-lived checkout
 poll avoids spending checkpoint space on that same transition repeatedly.
+
+## 13. Permission decisions and actual tools
+
+Linux, OpenCode 2.5.0, `build` agent. `python3 scripts/check-live-ledger.py
+--permissions` submits no prompt. `OpenCodeHost::evaluate_permission` posts
+the agent, action and concrete resources to `/api/session/{id}/permission`.
+It returns `allow`, `deny` or `ask`; an ask may create a pending request.
+The client never answers that request. Ten decisions matched expectations:
+read and edit of `tracked.txt` allowed; neighbor edit, mixed edit, outside
+read and edit, external directory, shell, subagent and execute denied.
+Session allows alone did not overcome a blanket host policy denial. The
+fixture also permits the two exact resources in the host tool policy.
+
+`python3 scripts/check-tool-boundary.py` runs the same matrix and then
+drives the real tools using a scripted loopback provider, isolated home
+and disposable Git checkout. Read and edit succeeded. Writing `other.txt`
+failed with `permission.rejected` for `edit`; writing `../source/other.txt`
+failed for `external_directory`. Shell and subagent calls returned tool
+unavailable, not a runtime permission rejection. Only the intended file
+changed, neither HEAD moved, and no child session appeared in the final
+inventory. Cleanup left no sessions.
+
+## 14. Two scoped writes through the normal controller
+
+`python3 scripts/check-tool-boundary.py --pair` drives `normal dispatch-wave`
+through a test-only embedding. The host policy permits editing `left.txt`
+and `right.txt`; each session permits only its own name. The local provider
+waits for both turns before issuing either write and for both tool responses
+before attempting the opposite name in each checkout. Both writes completed,
+both cross-scope writes were denied for `edit`, and each reopened v4 journal
+reported one completed attempt. The controller committed the observed files
+in two detached SHA-1 worktrees and merged them in a third. Scope and blob
+checks ran on each tip. Structural `join` returned unverified; `verify-join`
+returned the merge as `delivery_commit` after both blobs and the exact file
+list were checked. The source remained clean at baseline. Sessions were deleted.
+
+These observations apply to these specific policies, sessions and paths.
+The provider is deterministic; it makes no upstream model call. The fixture
+supplies synthetic review identities. It proves neither independent human
+review nor general confinement or a production `NormalHost` boundary.

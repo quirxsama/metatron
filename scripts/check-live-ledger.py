@@ -29,11 +29,10 @@ CONFIG = {
 }
 
 
-def matches(model):
-    return (model.get("providerID"), model.get("id")) == (PROVIDER, NAME)
+def wait_ready(server, port, password, target=MODEL):
+    def matches(model):
+        return (model.get("providerID"), model.get("id")) == tuple(target.split("/"))
 
-
-def wait_ready(server, port, password):
     auth = base64.b64encode(f"opencode:{password}".encode()).decode()
     client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -54,7 +53,7 @@ def wait_ready(server, port, password):
             if any(matches(m) and m.get("enabled") is True for m in rows("model")) and any(
                 a.get("id") == "build" and matches(a.get("model") or {}) for a in rows("agent")
             ):
-                return
+                return rows
         except (urllib.error.URLError, TimeoutError):
             pass
         time.sleep(0.5)
@@ -132,6 +131,7 @@ def main():
     mode.add_argument("--allow-paid-turn", choices=[MODEL], help="Submit one prompt (default: check readiness only).")
     mode.add_argument("--allow-paid-pair", choices=[MODEL], help="Submit one prompt in each of two linked worktrees.")
     mode.add_argument("--session-loss", action="store_true", help="Delete an idle session and stop its service without prompting.")
+    mode.add_argument("--permissions", action="store_true", help="Evaluate concrete session decisions without submitting a prompt.")
     disruption = parser.add_mutually_exclusive_group()
     disruption.add_argument("--interrupt", action="store_true", help="Reopen while busy, interrupt and reconcile the same attempt.")
     disruption.add_argument("--service-loss", action="store_true", help="Stop the disposable service while busy, check the offline ledger and restart it.")
@@ -150,12 +150,23 @@ def main():
         env.pop("METATRON_LIVE_MODEL", None)
         env.pop("METATRON_LIVE_PAIR", None)
         env.pop("OPENCODE_CONFIG_CONTENT", None)
-        Path(root, "opencode.json").write_text(json.dumps(CONFIG), encoding="utf-8")
+        config = dict(CONFIG)
+        if args.permissions:
+            # The transport probes intentionally hard-deny even permitted tools.
+            config["policies"] = [
+                *CONFIG["policies"],
+                {"action": "tool.use", "resource": "read:tracked.txt", "effect": "allow"},
+                {"action": "tool.use", "resource": "edit:tracked.txt", "effect": "allow"},
+            ]
+        Path(root, "opencode.json").write_text(json.dumps(config), encoding="utf-8")
         with start_service(root, env) as server:
             try:
                 wait_ready(server, port, password)
                 if args.session_loss:
                     check_ledger(server, root, env, "live::session_loss")
+                    return
+                if args.permissions:
+                    check_ledger(server, root, env, "live::permission_matrix")
                     return
                 if args.allow_paid_pair:
                     env["METATRON_LIVE_MODEL"] = MODEL

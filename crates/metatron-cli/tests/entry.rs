@@ -1405,7 +1405,7 @@ mod normal {
         }
     }
 
-    fn commit(repo: &Repo, path: &str) {
+    pub(super) fn commit(repo: &Repo, path: &str) {
         strings(&repo.assigned, &["add", path]);
         strings(
             &repo.assigned,

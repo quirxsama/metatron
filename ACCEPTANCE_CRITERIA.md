@@ -28,6 +28,8 @@ rechecks, serial handoff, exact merge inspection and joint acceptance.
 They do not establish authentication of real runners or reviewers. Killing
 the service mid-turn and restarting preserved one submission and the
 recovery fence; the persisted busy state did not prove continued execution.
-Concurrent scoped edits, effective permissions, served-model
+Concurrent scoped edits and cross-scope denials passed with real OpenCode
+tools and a local scripted provider. The joined Git fixture uses synthetic
+review identities. Production permission enforcement, served-model
 identity and the [comparative suite](BENCHMARK_PLAN.md) remain unverified.
 The published Community build does not close these gates.

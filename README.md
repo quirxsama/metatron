@@ -133,6 +133,12 @@ There is no CLI flag to assert permissions. A driver must establish effective
 tools, permissions, root and transport limits for the prepared session and
 keep them in force. The OpenCode adapter alone does not prove this.
 
+To exercise [scoped tools on Linux](docs/probes/opencode-sdk-1.19.3.md#13-permission-decisions-and-actual-tools)
+with OpenCode 2.5.0, run `python3 scripts/check-tool-boundary.py` and repeat
+with `--pair`. The latter runs two workers through scoped writes, recovery,
+Git merge and joint acceptance in disposable checkouts. Both checks use a
+local scripted provider; reviewer identities are test fixtures.
+
 | `next` | Meaning |
 |---|---|
 | `dispatch` | One ready task on a clean checkout at `base_commit`. Preview shows the requested model and prompt fingerprint. Step checks the driver boundary and journal revision, then reserves before creating or prompting. |
