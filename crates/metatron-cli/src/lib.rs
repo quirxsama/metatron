@@ -9,7 +9,7 @@
 #![forbid(unsafe_code)]
 
 mod normal;
-pub use normal::{BoundaryRefusal, NormalHost};
+pub use normal::{BoundaryRefusal, Candidate, NormalHost};
 
 use std::{
     ffi::OsString,
@@ -44,7 +44,7 @@ struct Error(&'static str, &'static str);
 
 const USAGE: Error = Error(
     "usage",
-    "Use validate PLAN [--emit-v2|--governance], init PLAN, status, normal preview|step, \
+    "Use validate PLAN [--emit-v2|--governance], init PLAN, status, normal preview|step, normal recheck SEQUENCE, \
      routing compile --preset PRESET --plan PLAN [--snapshot FILE] [--overrides FILE] \
      [--out FILE] [--check], routing preview --policy POLICY --plan PLAN, \
      routing activate --policy POLICY --run-dir DIR --source SOURCE --baseline FULL_OID \
@@ -87,7 +87,8 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 }
 
 /// Execute with a trusted driver supplied by the embedding binary, never by
-/// plan data or a command-line switch. Only `normal step` can call this host.
+/// plan data or a command-line switch. Only `normal step` and an explicit
+/// `normal recheck` can call this host.
 pub fn run_with_host(args: impl IntoIterator<Item = OsString>, host: &dyn NormalHost) -> ExitCode {
     invoke(args.into_iter(), Some(host))
 }
@@ -1127,6 +1128,10 @@ fn private_store(path: &Path, tree: &Worktree) -> Result<(CheckpointStore, Strin
 fn runtime_error(error: RuntimeError) -> Error {
     match error {
         RuntimeError::Store(StoreError::AlreadyExists) => STATE_NOT_EMPTY,
+        RuntimeError::Store(StoreError::Conflict) => Error(
+            "checkpoint_conflict",
+            "The checkpoint changed. Preview the latest revision before continuing.",
+        ),
         RuntimeError::Store(StoreError::DurabilityUncertain(_)) => Error(
             "durability_uncertain",
             "Publication may have occurred. Reread and reconcile; do not retry blindly.",

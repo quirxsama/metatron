@@ -5,7 +5,11 @@ use super::{
     verified_preview,
 };
 use metatron_core::{
-    lifecycle::{RouteBinding, RouteIntent, RunContext, WorkerExit},
+    lifecycle::{
+        ArtifactFingerprint, AttemptId, EventKind, Integration, RouteBinding, RouteIntent,
+        RunContext, RunState, TrustedAction, Verification, WorkerExit, WorkerIdentity,
+        WorkerReport,
+    },
     plan::{Role, Task},
     prompt::PromptMetadata,
     routing::preview::PreviewIntent,
@@ -16,7 +20,9 @@ use metatron_host_opencode::{
     DispatchError, Host, RouteTable, SessionSpec, conductor::prepare_checkout, reconcile,
 };
 use serde_json::json;
-use std::{ffi::OsString, path::PathBuf};
+use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
+
+mod review;
 
 const HOST_REQUIRED: Error = Error(
     "normal.host_required",
@@ -31,6 +37,14 @@ const NOT_READY: Error = Error(
 #[derive(Debug)]
 pub struct BoundaryRefusal;
 
+/// An inspected detached revision, not proof of who produced or checked it.
+pub struct Candidate<'a> {
+    pub context: &'a RunContext,
+    pub task: &'a Task,
+    pub attempt: &'a AttemptId,
+    pub head: &'a ArtifactFingerprint,
+}
+
 /// Trusted driver contract. The driver must independently establish the
 /// effective root, tools, permissions and transport limits for this exact
 /// session before returning its root. Neither a request nor its echo suffices.
@@ -43,6 +57,37 @@ pub trait NormalHost: Host {
         spec: &SessionSpec,
         prompt: &PromptMetadata,
     ) -> Result<PathBuf, BoundaryRefusal>;
+
+    /// Authenticate the sender independently of the worker's claims. Confirm
+    /// quiescence, including queued and descendant work, before attesting.
+    fn worker_report(
+        &self,
+        _: &Candidate<'_>,
+    ) -> Result<(WorkerIdentity, WorkerReport), BoundaryRefusal> {
+        Err(BoundaryRefusal)
+    }
+
+    /// Observe an independent integrator's selection of this exact commit.
+    /// Do not change the checkout or infer acceptance from a clean diff.
+    fn integration(&self, _: &Candidate<'_>) -> Result<Integration, BoundaryRefusal> {
+        Err(BoundaryRefusal)
+    }
+
+    /// Collect authenticated runner and independent reviewer observations.
+    /// Check names are identifiers, never command lines. Return negative
+    /// outcomes as observations; refuse if provenance is unknown.
+    fn verification(&self, _: &Candidate<'_>) -> Result<Verification, BoundaryRefusal> {
+        Err(BoundaryRefusal)
+    }
+
+    /// A recheck needs its own reason and fresh evidence for failed gates.
+    fn recheck(
+        &self,
+        _: &Candidate<'_>,
+        _supersedes: u64,
+    ) -> Result<(String, Verification), BoundaryRefusal> {
+        Err(BoundaryRefusal)
+    }
 }
 
 fn dispatch_error(error: DispatchError) -> Error {
@@ -60,9 +105,17 @@ pub(super) fn command(
     mut args: impl Iterator<Item = OsString>,
     host: Option<&dyn NormalHost>,
 ) -> Result<Response, Failure> {
-    let step = match args.next().as_deref().and_then(|arg| arg.to_str()) {
-        Some("preview") => false,
-        Some("step") => true,
+    let (step, recheck) = match args.next().as_deref().and_then(|arg| arg.to_str()) {
+        Some("preview") => (false, None),
+        Some("step") => (true, None),
+        Some("recheck") => {
+            let sequence = args
+                .next()
+                .and_then(|s| s.to_str()?.parse::<u64>().ok())
+                .filter(|n| *n != 0)
+                .ok_or(USAGE)?;
+            (true, Some(sequence))
+        }
         _ => return Err(USAGE.into()),
     };
     let binding = Binding::parse(args)?;
@@ -76,12 +129,30 @@ pub(super) fn command(
     let snapshot = runtime.snapshot().map_err(|_| CHECKPOINT)?;
     let run = snapshot.run();
     let plan = run.validated_plan();
+    let mut verified = BTreeMap::new();
+    for event in snapshot.events() {
+        if let EventKind::Trusted(
+            TrustedAction::Verify(item)
+            | TrustedAction::Recheck {
+                verification: item, ..
+            },
+        ) = &event.kind
+            && item.outcomes_passed()
+        {
+            verified.insert(item.attempt.task.as_str(), &item.review.artifact);
+        }
+    }
     let mut out = json!({
         "revision": snapshot.revision(),
         "run_id": run.context().run_id,
         "policy_digest": run.routing_policy_digest(),
+        "verified_tasks": verified,
     });
 
+    // Never interpret a stale recheck as a request to dispatch or reconcile.
+    if recheck.is_some() && (run.occupied_slots() != 1 || !run.unreconciled().is_empty()) {
+        return Err(review::STALE_RECHECK.into());
+    }
     // Never gate observation of an existing worker on today's launch policy.
     if !run.unreconciled().is_empty() {
         out["next"] = json!("reconcile");
@@ -111,25 +182,34 @@ pub(super) fn command(
                     out["attempt"] = json!(attempt);
                     out["exit"] = json!(exit);
                     out["verified"] = json!(false);
-                    if exit != WorkerExit::Completed {
+                    if exit != WorkerExit::Completed || run.run_state() != RunState::Running {
                         break;
                     }
-                    let changes = tree
-                        .inspect_candidate(
-                            &repo, head.as_str(), &task.reads, &task.writes, planning(task),
-                        )
-                        .map_err(|_| Error(
-                            "normal.candidate_rejected",
-                            "The detached candidate is dirty, out of scope or cannot be inspected.",
-                        ))?;
-                    out["next"] = json!("review");
-                    out["candidate"] = json!(head.as_str());
-                    out["changed_paths"] =
-                        json!(changes.iter().map(|c| c.path()).collect::<Vec<_>>());
-                    break;
+                    let candidate = Candidate {
+                        context: run.context(),
+                        task,
+                        attempt,
+                        head: &head,
+                    };
+                    let request = review::Request {
+                        step,
+                        host,
+                        recheck,
+                    };
+                    candidate.review(&tree, &snapshot, &mut runtime, request, &mut out)?;
+                    return Ok(Response::Json(out));
                 }
             }
         }
+        if recheck.is_some() {
+            return Err(review::STALE_RECHECK.into());
+        }
+        return Ok(Response::Json(out));
+    }
+
+    if verified.len() == plan.plan().tasks.len() {
+        out["next"] = json!("idle");
+        out["state"] = json!(run.run_state());
         return Ok(Response::Json(out));
     }
 
@@ -173,6 +253,19 @@ pub(super) fn command(
         out["state"] = json!(run.run_state());
         return Ok(Response::Json(out));
     };
+    // Restoring the original baseline can make a checkout clean while
+    // discarding the exact commit a dependent task needs.
+    if (!verified.is_empty() && &head != tree.baseline())
+        || task
+            .depends_on
+            .iter()
+            .any(|id| verified.get(id.as_str()).copied() != Some(tree.baseline()))
+    {
+        out["next"] = json!("operator");
+        out["reason"] = json!("checkout_handoff");
+        out["task"] = json!(task.id);
+        return Ok(Response::Json(out));
+    }
     tree.check_ready(&repo, &task.reads, &task.writes, planning(task))
         .map_err(|_| NOT_READY)?;
     out["next"] = json!("dispatch");

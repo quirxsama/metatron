@@ -20,8 +20,9 @@ All rows are necessary for a stable 4.0.0 release. No completion claim follows s
 
 **Full release gate: not qualified.** The [implementation ledger](ROADMAP.md)
 records Linux CLI and MCP observer checks, a real adapter round trip, and
-fake-host tests of journal-bound dispatch, repeated recovery and scoped
-candidate inspection on a real linked Git checkout. The adapter round trip
-did not exercise the ledger. Live recovery, independent candidate checks, effective worker
-permissions, served-model identity and the [comparative suite](BENCHMARK_PLAN.md)
+fake-host tests of journal-bound dispatch, repeated recovery, commit-bound
+reports, independent review gates and rechecks on real linked Git checkouts.
+The adapter round trip did not exercise the ledger. Live recovery, authenticated
+runner and reviewer evidence, dependency handoff, effective worker permissions,
+served-model identity and the [comparative suite](BENCHMARK_PLAN.md)
 remain unverified. The published Community build does not close these gates.

@@ -459,6 +459,26 @@ pub struct Verification {
     pub review: ReviewObservation,
 }
 
+impl Verification {
+    /// Outcomes only. Identity, completeness and freshness are validated by the
+    /// journal; this predicate alone never authorizes a state transition.
+    pub fn outcomes_passed(&self) -> bool {
+        self.review.outcome == ReviewOutcome::Accepted
+            && self
+                .checks
+                .iter()
+                .all(|check| check.outcome == CheckOutcome::Passed)
+    }
+}
+
+/// Replay-derived evidence for one completed, still-open attempt.
+pub struct PendingReview<'a> {
+    pub reported: Option<&'a str>,
+    pub integration: Option<&'a Integration>,
+    pub negative_sequence: Option<u64>,
+    pub verifications_remaining: u8,
+}
+
 /// The run-wide budget ceiling frozen by the first [`Run::approve_budget`].
 ///
 /// The ceiling is a journaled claim, not an attestation: this crate only records
@@ -1213,6 +1233,25 @@ impl Run {
             }
             TerminalObservation::NoWorker => None,
         }
+    }
+
+    /// Negative observations follow a task and digest across retries.
+    pub fn pending_review(&self, id: &AttemptId) -> Option<PendingReview<'_>> {
+        let attempt = self.attempt(id).ok()?;
+        if !completed(attempt) {
+            return None;
+        }
+        let integration = attempt.integration.as_ref();
+        Some(PendingReview {
+            reported: attempt.reported.as_deref(),
+            integration,
+            negative_sequence: integration.and_then(|item| {
+                self.last_negative
+                    .get(&(id.task.clone(), item.artifact.clone()))
+                    .copied()
+            }),
+            verifications_remaining: MAX_VERIFICATIONS_PER_ATTEMPT - attempt.verification_count,
+        })
     }
 
     pub fn unreconciled(&self) -> &BTreeSet<AttemptId> {
@@ -2185,12 +2224,7 @@ impl Run {
                 "recheck of a negative gate requires fresh evidence",
             )?;
         }
-        if review.outcome == ReviewOutcome::Accepted
-            && verification
-                .checks
-                .iter()
-                .all(|c| c.outcome == CheckOutcome::Passed)
-        {
+        if verification.outcomes_passed() {
             self.last_negative.remove(&key);
             self.finish(id, TaskState::Verified);
         } else {

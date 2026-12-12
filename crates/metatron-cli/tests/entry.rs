@@ -1062,8 +1062,15 @@ fn normal_step_blocks_rejected_plans_before_accessing_the_host() {
 
 mod normal {
     use super::*;
-    use metatron_cli::{BoundaryRefusal, NormalHost, run_with_host};
-    use metatron_core::{lifecycle::RunContext, plan::Task, prompt::PromptMetadata};
+    use metatron_cli::{BoundaryRefusal, Candidate, NormalHost, run_with_host};
+    use metatron_core::{
+        lifecycle::{
+            CheckObservation, CheckOutcome, Integration, ReviewObservation, ReviewOutcome,
+            RunContext, Usage, Verification, WorkerIdentity, WorkerReport,
+        },
+        plan::{Role, Task},
+        prompt::PromptMetadata,
+    };
     use metatron_host_opencode::{
         Admission, ExecutionOutcome, Host, HostError, ModelRef, Prompt, ReportedCost, SessionClock,
         SessionId, SessionSpec, SessionState,
@@ -1072,6 +1079,21 @@ mod normal {
         cell::{Cell, RefCell},
         process::ExitCode,
     };
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Evidence {
+        Missing,
+        CompetingReport,
+        WrongSender,
+        WrongCommit,
+        DifferentIntegration,
+        SelfReview,
+        MissingCheck,
+        WrongCheck,
+        ChangeHead,
+        FailedCheck,
+        Good,
+    }
 
     struct Driver<'a> {
         repo: &'a Repo,
@@ -1084,6 +1106,9 @@ mod normal {
         failed: bool,
         lose_ack: bool,
         remove_policy: bool,
+        evidence: Cell<Evidence>,
+        reports: Cell<usize>,
+        reviews: Cell<usize>,
     }
 
     impl<'a> Driver<'a> {
@@ -1099,6 +1124,9 @@ mod normal {
                 failed: false,
                 lose_ack: false,
                 remove_policy: false,
+                evidence: Cell::new(Evidence::Missing),
+                reports: Cell::default(),
+                reviews: Cell::default(),
             }
         }
 
@@ -1107,6 +1135,13 @@ mod normal {
                 self.repo.normal("step").get_args().map(OsStr::to_owned),
                 self,
             )
+        }
+
+        fn recheck(&self, sequence: u64) -> ExitCode {
+            let mut cmd = cli();
+            cmd.args(["normal", "recheck", &sequence.to_string()])
+                .args(self.repo.normal("step").get_args().skip(2));
+            run_with_host(cmd.get_args().map(OsStr::to_owned), self)
         }
 
         fn view(&self, spec: &SessionSpec) -> SessionState {
@@ -1145,6 +1180,110 @@ mod normal {
             }
             self.checked.replace(Some((spec.clone(), meta.clone())));
             self.root.clone().ok_or(BoundaryRefusal)
+        }
+
+        fn worker_report(
+            &self,
+            candidate: &Candidate<'_>,
+        ) -> Result<(WorkerIdentity, WorkerReport), BoundaryRefusal> {
+            self.reports.set(self.reports.get() + 1);
+            if self.evidence.get() == Evidence::Missing {
+                return Err(BoundaryRefusal);
+            }
+            if self.evidence.get() == Evidence::CompetingReport {
+                // Another controller commits after this one's snapshot.
+                self.evidence.set(Evidence::Good);
+                assert_eq!(self.step(), ExitCode::SUCCESS);
+            }
+            let mut observed = WorkerIdentity {
+                handle: self.checked.borrow().as_ref().unwrap().0.id.to_string(),
+                actor: candidate.context.backend.clone(),
+            };
+            let report = WorkerReport {
+                worker: observed.clone(),
+                attempt: candidate.attempt.clone(),
+                artifact: if self.evidence.get() == Evidence::WrongCommit {
+                    self.repo.baseline.clone()
+                } else {
+                    strings(&self.repo.assigned, &["rev-parse", "HEAD"])
+                },
+                usage: Usage::Unknown,
+            };
+            if self.evidence.get() == Evidence::WrongSender {
+                observed.handle = "other-session".into();
+            }
+            Ok((observed, report))
+        }
+
+        fn integration(&self, candidate: &Candidate<'_>) -> Result<Integration, BoundaryRefusal> {
+            Ok(Integration {
+                attempt: candidate.attempt.clone(),
+                candidate: candidate.head.as_str().into(),
+                artifact: if self.evidence.get() == Evidence::DifferentIntegration {
+                    metatron_core::lifecycle::ArtifactFingerprint::parse(&self.repo.baseline)
+                        .unwrap()
+                } else {
+                    candidate.head.clone()
+                },
+                integrator: "fixture-integrator".into(),
+                evidence: "detached-candidate".into(),
+            })
+        }
+
+        fn verification(&self, candidate: &Candidate<'_>) -> Result<Verification, BoundaryRefusal> {
+            self.reviews.set(self.reviews.get() + 1);
+            let blob = format!("{}:tracked.txt", candidate.head.as_str());
+            let contents = strings(&self.repo.assigned, &["show", &blob]);
+            let mut checks = vec![CheckObservation {
+                attempt: candidate.attempt.clone(),
+                artifact: candidate.head.clone(),
+                name: candidate.task.checks[0].clone(),
+                runner: "fixture-runner".into(),
+                outcome: if contents == "candidate" && self.evidence.get() != Evidence::FailedCheck
+                {
+                    CheckOutcome::Passed
+                } else {
+                    CheckOutcome::Failed
+                },
+                evidence: format!("blob-check-{}", self.reviews.get()),
+            }];
+            match self.evidence.get() {
+                Evidence::WrongCheck => {
+                    checks[0].artifact =
+                        metatron_core::lifecycle::ArtifactFingerprint::parse(&self.repo.baseline)
+                            .unwrap()
+                }
+                Evidence::MissingCheck => checks.clear(),
+                Evidence::ChangeHead => {
+                    fs::write(self.repo.assigned.join("tracked.txt"), "swapped").unwrap();
+                    commit(self.repo, "tracked.txt");
+                }
+                _ => {}
+            }
+            Ok(Verification {
+                attempt: candidate.attempt.clone(),
+                checks,
+                review: ReviewObservation {
+                    attempt: candidate.attempt.clone(),
+                    artifact: candidate.head.clone(),
+                    reviewer: if self.evidence.get() == Evidence::SelfReview {
+                        candidate.context.backend.clone()
+                    } else {
+                        "fixture-reviewer".into()
+                    },
+                    role: Role::Sentinel,
+                    outcome: ReviewOutcome::Accepted,
+                    evidence: "review-ref".into(),
+                },
+            })
+        }
+
+        fn recheck(
+            &self,
+            candidate: &Candidate<'_>,
+            _: u64,
+        ) -> Result<(String, Verification), BoundaryRefusal> {
+            Ok(("runner recovered".into(), self.verification(candidate)?))
         }
     }
 
@@ -1201,6 +1340,181 @@ mod normal {
         );
     }
 
+    fn completed(repo: &Repo) -> Driver<'_> {
+        complete_first(repo, serde_json::from_str(PLAN).unwrap())
+    }
+
+    fn complete_first(repo: &Repo, mut plan: Value) -> Driver<'_> {
+        plan["tasks"][0]["writes"] = json!(["tracked.txt"]);
+        fs::write(&repo.plan, plan.to_string()).unwrap();
+        success(output(&mut repo.run("init")));
+        let driver = Driver::new(repo);
+        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        fs::write(repo.assigned.join("tracked.txt"), "candidate\n").unwrap();
+        commit(repo, "tracked.txt");
+        driver.finished.set(true);
+        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        driver.evidence.set(Evidence::Good);
+        driver
+    }
+
+    #[test]
+    fn a_verified_dependency_cannot_be_silently_lost_on_the_original_baseline() {
+        let repo = Repo::new("sha1");
+        let mut plan: Value = serde_json::from_str(ROUTING_PLAN).unwrap();
+        let mut dependent = plan["tasks"][0].clone();
+        dependent["id"] = json!("docs");
+        dependent["goal"] = json!("Document the change");
+        dependent["depends_on"] = json!(["build"]);
+        dependent["reads"] = json!(["tracked.txt"]);
+        dependent["writes"] = json!(["docs.md"]);
+        plan["tasks"].as_array_mut().unwrap().push(dependent);
+        let driver = complete_first(&repo, plan);
+        for _ in 0..3 {
+            assert_eq!(driver.step(), ExitCode::SUCCESS);
+        }
+        let oid = strings(&repo.assigned, &["rev-parse", "HEAD"]);
+        let before = tree(&repo.state);
+        for head in [&repo.baseline, &oid] {
+            strings(&repo.assigned, &["checkout", "--detach", head]);
+            let preview = success(output(&mut repo.normal("preview")));
+            assert_eq!(preview["next"], "operator");
+            assert_eq!(preview["reason"], "checkout_handoff");
+            assert_eq!(preview["verified_tasks"]["build"], oid);
+            assert_eq!(driver.step(), ExitCode::SUCCESS);
+            assert_eq!(strings(&repo.assigned, &["rev-parse", "HEAD"]), *head);
+        }
+        assert_eq!(driver.prompts.get(), 1);
+        assert_eq!(tree(&repo.state), before);
+    }
+
+    #[test]
+    fn review_resumes_at_each_committed_gate_and_rejects_unmatched_evidence() {
+        let repo = Repo::new("sha256");
+        let driver = completed(&repo);
+        for (stage, refusals) in [
+            (
+                "report",
+                &[Evidence::WrongSender, Evidence::WrongCommit][..],
+            ),
+            ("integrate", &[Evidence::DifferentIntegration][..]),
+            (
+                "verify",
+                &[
+                    Evidence::SelfReview,
+                    Evidence::MissingCheck,
+                    Evidence::WrongCheck,
+                ][..],
+            ),
+        ] {
+            let before = tree(&repo.state);
+            let preview = success(output(&mut repo.normal("preview")));
+            assert_eq!(preview["stage"], stage);
+            assert_eq!(preview["verified"], false);
+            for refusal in refusals {
+                driver.evidence.set(*refusal);
+                assert_eq!(driver.step(), ExitCode::FAILURE);
+                assert_eq!(tree(&repo.state), before);
+            }
+            driver.evidence.set(Evidence::Good);
+            assert_eq!(driver.step(), ExitCode::SUCCESS);
+        }
+        let done = success(output(&mut repo.normal("preview")));
+        assert_eq!(done["next"], "idle");
+        assert_eq!(
+            done["verified_tasks"]["build"],
+            strings(&repo.assigned, &["rev-parse", "HEAD"])
+        );
+        assert_eq!(driver.reports.get(), 3);
+        assert_eq!(driver.prompts.get(), 1);
+        assert_eq!(strings(&repo.source, &["rev-parse", "HEAD"]), repo.baseline);
+    }
+
+    #[test]
+    fn competing_report_commits_once_and_resume_does_not_request_it_again() {
+        let repo = Repo::new("sha1");
+        let driver = completed(&repo);
+        let before = success(output(&mut repo.normal("preview")));
+        driver.evidence.set(Evidence::CompetingReport);
+        assert_eq!(driver.step(), ExitCode::FAILURE);
+        let after = success(output(&mut repo.normal("preview")));
+        assert_eq!(after["revision"], before["revision"].as_u64().unwrap() + 1);
+        assert_eq!(after["stage"], "integrate");
+        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        assert_eq!(driver.reports.get(), 2);
+        assert_eq!(driver.prompts.get(), 1);
+    }
+
+    #[test]
+    fn changing_an_in_scope_commit_during_verification_cannot_certify_either_head() {
+        let repo = Repo::new("sha1");
+        let driver = completed(&repo);
+        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        let before = tree(&repo.state);
+        driver.evidence.set(Evidence::ChangeHead);
+        assert_eq!(driver.step(), ExitCode::FAILURE);
+        refusal(
+            output(&mut repo.normal("preview")),
+            1,
+            "normal.candidate_mismatch",
+        );
+        assert_eq!(tree(&repo.state), before);
+        assert_eq!(driver.reports.get(), 1);
+    }
+
+    #[test]
+    fn exhausted_checks_wait_for_the_operator_without_calling_the_driver() {
+        let repo = Repo::new("sha256");
+        let driver = completed(&repo);
+        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        driver.evidence.set(Evidence::FailedCheck);
+        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        let first = success(output(&mut repo.normal("preview")));
+        assert_eq!(
+            driver.recheck(first["negative_sequence"].as_u64().unwrap()),
+            ExitCode::SUCCESS
+        );
+        let before = tree(&repo.state);
+        let blocked = success(output(&mut repo.normal("step")));
+        assert_eq!(blocked["next"], "operator");
+        assert_eq!(blocked["rechecks_remaining"], 0);
+        assert_ne!(blocked["negative_sequence"], first["negative_sequence"]);
+        assert_eq!(
+            driver.recheck(blocked["negative_sequence"].as_u64().unwrap()),
+            ExitCode::FAILURE
+        );
+        assert_eq!(driver.reviews.get(), 2);
+        assert_eq!(tree(&repo.state), before);
+    }
+
+    #[test]
+    fn failed_check_is_durable_and_only_an_explicit_matching_recheck_can_pass() {
+        let repo = Repo::new("sha1");
+        let driver = completed(&repo);
+        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        driver.evidence.set(Evidence::FailedCheck);
+        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        let before = tree(&repo.state);
+        let blocked = success(output(&mut repo.normal("preview")));
+        assert_eq!(blocked["next"], "operator");
+        assert_eq!(blocked["verified"], false);
+        let negative = blocked["negative_sequence"].as_u64().unwrap();
+        driver.evidence.set(Evidence::Good);
+        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        assert_eq!(driver.recheck(negative + 1), ExitCode::FAILURE);
+        assert_eq!(driver.reviews.get(), 1);
+        assert_eq!(tree(&repo.state), before);
+        assert_eq!(driver.recheck(negative), ExitCode::SUCCESS);
+        assert_eq!(driver.recheck(negative), ExitCode::FAILURE);
+        let done = success(output(&mut repo.normal("preview")));
+        assert!(done["verified_tasks"]["build"].is_string());
+        assert_eq!(driver.reviews.get(), 2);
+        assert_eq!(driver.reports.get(), 1);
+    }
+
     #[test]
     fn lost_admission_then_live_then_terminal_yields_one_scoped_candidate() {
         let repo = Repo::new("sha256");
@@ -1236,6 +1550,8 @@ mod normal {
         let before = tree(&repo.state);
         let review = success(output(&mut repo.normal("preview")));
         assert_eq!(review["next"], "review");
+        assert_eq!(review["stage"], "report");
+        refusal(output(&mut repo.normal("step")), 1, "normal.host_required");
         assert_eq!(review["exit"], "completed");
         assert_eq!(review["verified"], false);
         assert_eq!(review["changed_paths"], json!(["tracked.txt"]));
@@ -1252,7 +1568,8 @@ mod normal {
             strings(&repo.source, &["show", "HEAD:tracked.txt"]),
             "baseline"
         );
-        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        // A terminal session and a scoped diff do not authenticate a report.
+        assert_eq!(driver.step(), ExitCode::FAILURE);
         fs::write(repo.assigned.join("extra.txt"), "outside").unwrap();
         commit(&repo, "extra.txt");
         refusal(

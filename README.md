@@ -137,14 +137,31 @@ keep them in force. The OpenCode adapter alone does not prove this.
 |---|---|
 | `dispatch` | One ready task on a clean checkout at baseline. Preview shows the requested model and prompt fingerprint. Step checks the driver boundary and journal revision, then reserves before creating or prompting. |
 | `reconcile` | Query existing attempts only, even on a dirty checkout or after policy expiry. Inspect `needs_operator` in the step response. A lost acknowledgment is never an instruction to resend. |
-| `review` | A completed worker left a clean, in-scope candidate. Inspect the reported commit and changed paths. `verified: false` means independent checks and integration are still required. |
-| `operator` | An open attempt needs a decision, including failed or stopped work. Files and reservations stay in place. |
+| `review` | Inspect `candidate`, `changed_paths` and `stage`. Each step records at most one evidence event for this exact detached commit. |
+| `operator` | Inspect failed or stopped work, a negative observation or a required checkout handoff. No automatic retry or reset. |
 | `blocked` | Resolve governance rejections before launch. Step refuses with `normal.governance_rejected`. |
 | `idle` | No task is ready. This does not establish completion. |
 
+Review advances through `report` (authenticated worker and matching commit),
+`integrate` (an independent integrator selects that commit without merging it)
+and `verify` (one result per required check and an independent review).
+The trusted driver must keep the checkout quiescent and authenticate the
+observations. Check names are identifiers, not shell commands. The controller
+checks the clean, scoped commit before and after collecting evidence. After
+`checkpoint_conflict`, preview again to find the first unrecorded stage.
+
+A successful command can record a **failed** check. Inspect `verified` and
+`verified_tasks` (task ID to commit). After a negative result, ordinary steps
+wait for the operator. When `rechecks_remaining` is positive, the embedding
+can invoke `normal recheck SEQUENCE` with the same flags, using the latest
+`negative_sequence`. The driver must supply a reason and fresh evidence for
+failed gates. Each attempt allows at most two verification observations.
+
 Use one controller per assigned checkout. The checkout allows one open
 attempt even if the plan permits parallel work. Git observations do not
-provide confinement. For routed runs the normal path selects only the
+provide confinement. `checkout_handoff` means the next task cannot safely
+start on the original baseline or current HEAD. The controller does not
+transfer commits between checkouts. For routed runs it selects only the
 primary from the [active archive](docs/design/checkpoint-v4.md#routed-dispatch).
 Do not run `routing reserve` as a preparatory step: it already consumes an
 attempt. After a failure, preview again before deciding what to do.

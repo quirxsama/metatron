@@ -49,10 +49,14 @@ The prompt branch and [release gates](ACCEPTANCE_CRITERIA.md) are separate.
    and obtains routed primaries from the verified, unexpired active archive.
    A fake host lost a prompt acknowledgment; two reopens observed live and
    terminal states with one reservation and one prompt. The real Git fixture
-   produced a scoped diff and rejected an out-of-scope follow-up.
-2. **Next:** bind authenticated worker reports, independent checks and review
-   to the inspected commit before integration. Prove effective host permissions
-   for the native driver separately from requested rules, then run an approved
+   produced a scoped diff and rejected an out-of-scope follow-up. On SHA-1
+   and SHA-256 fixtures the driver supplied a worker report, independent
+   candidate selection and verification evidence for one commit. Tests cover
+   competing reports, HEAD changes, self-review and explicit, bounded rechecks.
+2. **Next:** carry verified dependencies into the next assigned checkout.
+   Normal mode currently stops at `checkout_handoff` rather than resetting or
+   merging. Prove effective host permissions and evidence provenance for
+   the native driver separately from requested rules, then run an approved
    ledger-bound integration smoke. The standalone CLI has no such driver.
    A session model echo cannot establish which upstream model served a turn.
 3. Apply the [normal-mode comparison](BENCHMARK_PLAN.md#normal-mode-decision)
