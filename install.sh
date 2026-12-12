@@ -52,7 +52,7 @@ for platform do
     *) echo "Unsupported platform: $platform" >&2; exit 2 ;;
   esac
   target=$root/metatron
-  case " $targets " in *"|$target|"*) echo "Duplicate target: $target" >&2; exit 1;; esac
+  case "$targets|" in *"|$target|"*) echo "Duplicate target: $target" >&2; exit 1;; esac
   targets="$targets|$target"
 done
 # Validate every target before mutating any of them.
@@ -76,19 +76,42 @@ for target do
   stage=$(mktemp -d "$parent/.metatron-stage.XXXXXXXX")
   cleanup() { [ ! -d "$stage" ] || rm -rf -- "$stage"; }
   trap cleanup 0 HUP INT TERM
-  cp -R -- "$base/metatron/." "$stage/"
-  cp -- "$base/LICENSE" "$stage/LICENSE"
+  if ! cp -R -- "$base/metatron/." "$stage/" || ! cp -- "$base/LICENSE" "$stage/LICENSE"; then
+    echo "Install failed: $target (package copy)" >&2
+    exit 1
+  fi
+  # Interpreter-specific bytecode is local build output, not package content.
+  if ! find "$stage" -type f \( -name '*.pyc' -o -name '*.pyo' \) -exec rm -f -- {} +; then
+    echo "Install failed: $target (bytecode prune)" >&2
+    exit 1
+  fi
+  find "$stage" -depth -type d -name __pycache__ -exec rmdir -- {} + 2>/dev/null || true
   if [ -e "$target" ]; then
     mkdir -p -- "$backup_root"
     backup=$(mktemp -d "$backup_root/$(basename -- "$parent")-XXXXXXXX")
-    mv -- "$target" "$backup/metatron"
+    if ! mv -- "$target" "$backup/metatron"; then
+      rmdir -- "$backup" 2>/dev/null || true
+      echo "Install failed: $target (backup move)" >&2
+      exit 1
+    fi
     printf 'Backup: %s/metatron\n' "$backup"
   fi
   if ! mv -- "$stage" "$target"; then
-    if [ -n "${backup:-}" ] && [ ! -e "$target" ]; then mv -- "$backup/metatron" "$target"; fi
-    echo "Install failed: $target" >&2; exit 1
+    restored=0
+    if [ -n "$backup" ] && [ ! -e "$target" ] && mv -- "$backup/metatron" "$target"; then
+      restored=1
+      rmdir -- "$backup" 2>/dev/null || true
+    fi
+    if [ "$restored" -eq 1 ]; then
+      echo "Install failed: $target (previous skill restored)" >&2
+    elif [ -n "$backup" ]; then
+      echo "Install failed: $target (backup kept at $backup/metatron)" >&2
+    else
+      echo "Install failed: $target" >&2
+    fi
+    exit 1
   fi
   trap - 0 HUP INT TERM
   echo "Installed: $target"
 done
-printf 'Metatron portable skill 3.0.0 installed. Start a new session in the target agent.\n'
+printf 'Metatron portable skill 4.0.0 installed. Start a new session in the target agent.\n'
