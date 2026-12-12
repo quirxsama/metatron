@@ -443,6 +443,212 @@ impl HostMessage {
             .and_then(Value::as_str)
             .map(ExecutionOutcome::parse)
     }
+
+    /// The bounded identity and usage evidence this item carries when it is a
+    /// well-formed `assistant` item.
+    ///
+    /// Returns `None` for a non-assistant item and for an assistant item whose
+    /// envelope and raw payload disagree, whose message id or session id is
+    /// malformed, or whose id exceeds the evidence bound. An assistant item can
+    /// therefore be checked as `kind == "assistant"` followed by this method:
+    /// `None` then means "assistant, but not usable evidence".
+    ///
+    /// Every value is read from `raw`; nothing is reconstructed from the
+    /// envelope. Fields the item does not report stay unknown:
+    ///
+    /// * a missing, malformed or overflowing token counter makes the whole
+    ///   token report `None`, never a partial sum or a saturated one;
+    /// * a missing or malformed cost is [`ReportedCost::Unavailable`];
+    /// * a missing or malformed model is `None`;
+    /// * a missing or malformed agent is `None`.
+    ///
+    /// The probe exposes a resolved model, not a requested-versus-served pair
+    /// (probe §2), and reports `cost` as `0` for a paid provider (probe §6), so
+    /// the result is named and typed to keep both limits visible.
+    pub fn assistant_evidence(&self) -> Option<AssistantMessageEvidence> {
+        if self.kind != "assistant" {
+            return None;
+        }
+        let raw = self.raw.as_object()?;
+
+        // The envelope was derived from the same item by `wire::host_message`.
+        // If a caller supplied a different envelope, the item cannot be
+        // attributed to one identity, so no evidence is claimed.
+        if raw.get("id").and_then(Value::as_str) != Some(self.id.as_str()) {
+            return None;
+        }
+        if raw.get("type").and_then(Value::as_str) != Some(self.kind.as_str()) {
+            return None;
+        }
+
+        let raw_session = match raw.get("sessionID") {
+            None => None,
+            Some(value) => Some(value.as_str()?),
+        };
+        if raw_session != self.session_id.as_deref() {
+            return None;
+        }
+        let session_id = match raw_session {
+            None => None,
+            Some(value) => Some(SessionId::parse(value).ok()?),
+        };
+
+        let message_id = bounded_evidence_identifier(&self.id)?.to_owned();
+        let agent = raw
+            .get("agent")
+            .and_then(Value::as_str)
+            .and_then(bounded_evidence_identifier)
+            .map(str::to_owned);
+        let resolved_model = model_from_evidence(raw.get("model"));
+        let reported_tokens = tokens_from_evidence(raw.get("tokens"));
+        let reported_cost = cost_from_evidence(raw.get("cost"));
+
+        Some(AssistantMessageEvidence {
+            message_id,
+            session_id,
+            agent,
+            resolved_model,
+            reported_tokens,
+            reported_cost,
+        })
+    }
+}
+
+/// The longest identifier accepted in [`AssistantMessageEvidence`], in bytes.
+///
+/// The same bound the telemetry sidecar uses for its identifiers, so an
+/// identity that survives here can be recorded there without a second rule.
+const MAX_EVIDENCE_ID_BYTES: usize = 128;
+
+/// A non-empty, bounded, control-character-free identifier.
+fn bounded_evidence_identifier(value: &str) -> Option<&str> {
+    if value.is_empty()
+        || value.len() > MAX_EVIDENCE_ID_BYTES
+        || value.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(value)
+}
+
+/// The model the host resolved for a message, or `None` when it is absent or
+/// malformed.
+///
+/// Only the probe-pinned shape is read: `id` and `providerID` strings and an
+/// optional `variant` string. A model with any of those malformed is unknown
+/// rather than partially reported.
+fn model_from_evidence(value: Option<&Value>) -> Option<ModelRef> {
+    let model = value?.as_object()?;
+    let id = bounded_evidence_identifier(model.get("id")?.as_str()?)?;
+    let provider_id = bounded_evidence_identifier(model.get("providerID")?.as_str()?)?;
+    let variant = match model.get("variant") {
+        None => None,
+        Some(value) => Some(bounded_evidence_identifier(value.as_str()?).map(str::to_owned)?),
+    };
+    Some(ModelRef {
+        id: id.to_owned(),
+        provider_id: provider_id.to_owned(),
+        variant,
+    })
+}
+
+/// A complete token report, or `None` when any counter is missing, malformed or
+/// outside `u64`.
+///
+/// All five counters the probe pins are required. A partial block is not summed
+/// and an out-of-range counter is not saturated: either would present a number
+/// the host did not report as if it were evidence.
+fn tokens_from_evidence(value: Option<&Value>) -> Option<TokenUsage> {
+    let tokens = value?.as_object()?;
+    let cache = tokens.get("cache")?.as_object()?;
+    Some(TokenUsage {
+        input: tokens.get("input")?.as_u64()?,
+        output: tokens.get("output")?.as_u64()?,
+        reasoning: tokens.get("reasoning")?.as_u64()?,
+        cache_read: cache.get("read")?.as_u64()?,
+        cache_write: cache.get("write")?.as_u64()?,
+    })
+}
+
+/// A reported cost, or [`ReportedCost::Unavailable`] when it is absent or not a
+/// finite, non-negative number.
+///
+/// A negative or non-numeric figure is a malformed observation, not a cost of
+/// zero, so it is unknown. A reported zero stays a reported zero and is still
+/// only advisory (probe §6).
+fn cost_from_evidence(value: Option<&Value>) -> ReportedCost {
+    match value.and_then(Value::as_f64) {
+        Some(amount) if amount.is_finite() && amount >= 0.0 => ReportedCost::Advisory { amount },
+        _ => ReportedCost::Unavailable,
+    }
+}
+
+/// Bounded identity and usage evidence for one assistant message.
+///
+/// Built only by [`HostMessage::assistant_evidence`] from the item's own raw
+/// payload. The view retains no unbounded value: the message id, session id,
+/// agent and model identifiers are each at most 128 bytes with no control
+/// characters, token counters are five `u64`s, and the cost is one advisory
+/// number.
+///
+/// Three limits are deliberate and are carried in the names:
+///
+/// * [`Self::resolved_model`] is the model the host resolved for the message,
+///   not proof of the model that served the turn (probe §2);
+/// * [`Self::reported_cost`] is advisory; a zero is not evidence of zero spend
+///   (probe §6);
+/// * [`Self::reported_tokens`] is `None` unless every counter was reported as an
+///   in-range integer, so unknown is never rendered as zero.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AssistantMessageEvidence {
+    message_id: String,
+    session_id: Option<SessionId>,
+    agent: Option<String>,
+    resolved_model: Option<ModelRef>,
+    reported_tokens: Option<TokenUsage>,
+    reported_cost: ReportedCost,
+}
+
+impl AssistantMessageEvidence {
+    /// The message's bounded id. This identifies the evidence; it is not a
+    /// capacity claim or an ownership token.
+    pub fn message_id(&self) -> &str {
+        &self.message_id
+    }
+
+    /// The session the item named, when it named a well-formed one.
+    pub fn session_id(&self) -> Option<&SessionId> {
+        self.session_id.as_ref()
+    }
+
+    /// The agent name the item reported, when it was a well-formed string.
+    ///
+    /// This is the reported name, not proof of which agent served the turn.
+    pub fn agent(&self) -> Option<&str> {
+        self.agent.as_deref()
+    }
+
+    /// The model the host resolved for this message.
+    ///
+    /// `None` means the item did not carry a well-formed model. A present value
+    /// is not the served model: the probe exposes no requested-versus-served
+    /// pair.
+    pub fn resolved_model(&self) -> Option<&ModelRef> {
+        self.resolved_model.as_ref()
+    }
+
+    /// The complete token report, or `None` when it is unknown.
+    ///
+    /// Zero counters are reported as `Some(TokenUsage::default())`; a missing,
+    /// malformed or out-of-range counter is `None`.
+    pub fn reported_tokens(&self) -> Option<TokenUsage> {
+        self.reported_tokens
+    }
+
+    /// The cost the item reported. Advisory only; see [`ReportedCost`].
+    pub fn reported_cost(&self) -> ReportedCost {
+        self.reported_cost
+    }
 }
 
 /// `GET /api/info`, the connectivity and auth check.
@@ -657,5 +863,351 @@ mod tests {
             ..TokenUsage::default()
         };
         assert_eq!(usage.total(), u64::MAX);
+    }
+
+    fn evidence_message(raw: Value) -> HostMessage {
+        HostMessage {
+            id: raw
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            kind: raw
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            session_id: raw
+                .get("sessionID")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            raw,
+        }
+    }
+
+    fn assistant_raw() -> Value {
+        serde_json::json!({
+            "id": "msg_1",
+            "type": "assistant",
+            "sessionID": "ses_0123456789abcdef",
+            "agent": "build",
+            "model": {"providerID": "opencode-go", "id": "deepseek-v4.1-flash"},
+            "tokens": {"input": 10, "output": 20, "reasoning": 3, "cache": {"read": 4, "write": 5}},
+            "cost": 0.0,
+            "content": []
+        })
+    }
+
+    #[test]
+    fn assistant_evidence_reads_identity_and_reported_usage() {
+        let evidence = evidence_message(assistant_raw())
+            .assistant_evidence()
+            .expect("a well-formed assistant item is evidence");
+        assert_eq!(evidence.message_id(), "msg_1");
+        assert_eq!(
+            evidence.session_id().map(SessionId::as_str),
+            Some("ses_0123456789abcdef")
+        );
+        assert_eq!(evidence.agent(), Some("build"));
+        assert_eq!(
+            evidence.resolved_model(),
+            Some(&ModelRef::new("opencode-go", "deepseek-v4.1-flash"))
+        );
+        assert_eq!(
+            evidence.reported_tokens(),
+            Some(TokenUsage {
+                input: 10,
+                output: 20,
+                reasoning: 3,
+                cache_read: 4,
+                cache_write: 5,
+            })
+        );
+        assert_eq!(
+            evidence.reported_cost(),
+            ReportedCost::Advisory { amount: 0.0 }
+        );
+        assert_eq!(evidence.reported_cost().advisory_amount(), Some(0.0));
+    }
+
+    #[test]
+    fn a_variant_is_carried_when_it_is_a_well_formed_string() {
+        let mut raw = assistant_raw();
+        raw["model"]["variant"] = serde_json::json!("thinking");
+        assert_eq!(
+            evidence_message(raw)
+                .assistant_evidence()
+                .and_then(|evidence| evidence.resolved_model().cloned()),
+            Some(ModelRef::new("opencode-go", "deepseek-v4.1-flash").with_variant("thinking"))
+        );
+    }
+
+    #[test]
+    fn nonassistant_items_supply_no_evidence() {
+        for kind in ["user", "idle", "assistant.delta"] {
+            let raw = serde_json::json!({
+                "id": "msg_1",
+                "type": kind,
+                "sessionID": "ses_0123456789abcdef",
+                "tokens": {"input": 1, "output": 2, "reasoning": 3, "cache": {"read": 4, "write": 5}}
+            });
+            assert!(
+                evidence_message(raw).assistant_evidence().is_none(),
+                "{kind:?} must not produce assistant evidence"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_usage_stays_unknown_not_zero() {
+        let mut raw = assistant_raw();
+        raw.as_object_mut().unwrap().remove("tokens");
+        raw.as_object_mut().unwrap().remove("cost");
+        let evidence = evidence_message(raw)
+            .assistant_evidence()
+            .expect("identity is still usable");
+        assert_eq!(evidence.reported_tokens(), None);
+        assert_eq!(evidence.reported_cost(), ReportedCost::Unavailable);
+        assert_eq!(evidence.reported_cost().advisory_amount(), None);
+    }
+
+    #[test]
+    fn a_reported_zero_token_block_is_zero_not_unknown() {
+        let mut raw = assistant_raw();
+        raw["tokens"] = serde_json::json!({
+            "input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}
+        });
+        assert_eq!(
+            evidence_message(raw)
+                .assistant_evidence()
+                .and_then(|evidence| evidence.reported_tokens()),
+            Some(TokenUsage::default())
+        );
+    }
+
+    #[test]
+    fn malformed_or_overflowing_counters_make_tokens_unknown() {
+        let invalid = [
+            (
+                "missing input",
+                serde_json::json!({"output": 1, "reasoning": 1, "cache": {"read": 1, "write": 1}}),
+            ),
+            (
+                "negative input",
+                serde_json::json!({"input": -1, "output": 1, "reasoning": 1, "cache": {"read": 1, "write": 1}}),
+            ),
+            (
+                "fractional input",
+                serde_json::json!({"input": 1.5, "output": 1, "reasoning": 1, "cache": {"read": 1, "write": 1}}),
+            ),
+            (
+                "string input",
+                serde_json::json!({"input": "1", "output": 1, "reasoning": 1, "cache": {"read": 1, "write": 1}}),
+            ),
+            (
+                "null input",
+                serde_json::json!({"input": null, "output": 1, "reasoning": 1, "cache": {"read": 1, "write": 1}}),
+            ),
+            (
+                "missing cache",
+                serde_json::json!({"input": 1, "output": 1, "reasoning": 1}),
+            ),
+            (
+                "cache is not an object",
+                serde_json::json!({"input": 1, "output": 1, "reasoning": 1, "cache": []}),
+            ),
+            (
+                "missing cache write",
+                serde_json::json!({"input": 1, "output": 1, "reasoning": 1, "cache": {"read": 1}}),
+            ),
+            (
+                "tokens is not an object",
+                serde_json::json!([1, 2, 3, 4, 5]),
+            ),
+        ];
+        for (label, tokens) in invalid {
+            let mut raw = assistant_raw();
+            raw["tokens"] = tokens;
+            let evidence = evidence_message(raw)
+                .assistant_evidence()
+                .unwrap_or_else(|| panic!("{label}: identity should remain usable"));
+            assert_eq!(
+                evidence.reported_tokens(),
+                None,
+                "{label}: an incomplete report must be unknown, not zero"
+            );
+        }
+
+        let mut raw = assistant_raw();
+        raw["tokens"]["input"] =
+            serde_json::from_str("18446744073709551616").expect("a JSON integer");
+        assert_eq!(
+            evidence_message(raw)
+                .assistant_evidence()
+                .and_then(|evidence| evidence.reported_tokens()),
+            None,
+            "an out-of-range counter must be unknown, not saturated"
+        );
+    }
+
+    #[test]
+    fn malformed_cost_is_unknown_not_zero() {
+        for bad in [
+            serde_json::json!("0"),
+            serde_json::json!(-1),
+            serde_json::json!(null),
+            serde_json::json!(true),
+            serde_json::json!([]),
+        ] {
+            let mut raw = assistant_raw();
+            raw["cost"] = bad.clone();
+            assert_eq!(
+                evidence_message(raw)
+                    .assistant_evidence()
+                    .map(|evidence| evidence.reported_cost()),
+                Some(ReportedCost::Unavailable),
+                "{bad} must not be read as a cost"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_model_is_unknown_not_partially_reported() {
+        for bad in [
+            serde_json::json!({"id": "m"}),
+            serde_json::json!({"providerID": "p"}),
+            serde_json::json!({"providerID": "p", "id": 5}),
+            serde_json::json!({"providerID": "p", "id": "m", "variant": 5}),
+            serde_json::json!([]),
+        ] {
+            let mut raw = assistant_raw();
+            raw["model"] = bad.clone();
+            assert_eq!(
+                evidence_message(raw)
+                    .assistant_evidence()
+                    .and_then(|evidence| evidence.resolved_model().cloned()),
+                None,
+                "{bad} must not produce a model"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_agent_is_unknown_without_losing_the_rest() {
+        for bad in [serde_json::json!(5), serde_json::json!("")] {
+            let mut raw = assistant_raw();
+            raw["agent"] = bad;
+            let evidence = evidence_message(raw)
+                .assistant_evidence()
+                .expect("the identity is still usable");
+            assert_eq!(evidence.agent(), None);
+            assert_eq!(evidence.message_id(), "msg_1");
+        }
+    }
+
+    #[test]
+    fn identity_or_envelope_mismatch_supplies_no_evidence() {
+        let cases = [
+            ("raw id differs", {
+                let mut raw = assistant_raw();
+                raw["id"] = serde_json::json!("msg_2");
+                HostMessage {
+                    id: "msg_1".to_owned(),
+                    kind: "assistant".to_owned(),
+                    session_id: Some("ses_0123456789abcdef".to_owned()),
+                    raw,
+                }
+            }),
+            ("raw type differs", {
+                let mut raw = assistant_raw();
+                raw["type"] = serde_json::json!("user");
+                HostMessage {
+                    id: "msg_1".to_owned(),
+                    kind: "assistant".to_owned(),
+                    session_id: Some("ses_0123456789abcdef".to_owned()),
+                    raw,
+                }
+            }),
+            ("raw session differs", {
+                let mut raw = assistant_raw();
+                raw["sessionID"] = serde_json::json!("ses_other");
+                HostMessage {
+                    id: "msg_1".to_owned(),
+                    kind: "assistant".to_owned(),
+                    session_id: Some("ses_0123456789abcdef".to_owned()),
+                    raw,
+                }
+            }),
+            ("raw id missing", {
+                let mut raw = assistant_raw();
+                raw.as_object_mut().unwrap().remove("id");
+                HostMessage {
+                    id: "msg_1".to_owned(),
+                    kind: "assistant".to_owned(),
+                    session_id: Some("ses_0123456789abcdef".to_owned()),
+                    raw,
+                }
+            }),
+            ("raw type missing", {
+                let mut raw = assistant_raw();
+                raw.as_object_mut().unwrap().remove("type");
+                HostMessage {
+                    id: "msg_1".to_owned(),
+                    kind: "assistant".to_owned(),
+                    session_id: Some("ses_0123456789abcdef".to_owned()),
+                    raw,
+                }
+            }),
+            ("envelope session but no raw session", {
+                let mut raw = assistant_raw();
+                raw.as_object_mut().unwrap().remove("sessionID");
+                HostMessage {
+                    id: "msg_1".to_owned(),
+                    kind: "assistant".to_owned(),
+                    session_id: Some("ses_0123456789abcdef".to_owned()),
+                    raw,
+                }
+            }),
+            ("raw session is malformed", {
+                let mut raw = assistant_raw();
+                raw["sessionID"] = serde_json::json!("ses/../x");
+                evidence_message(raw)
+            }),
+            (
+                "raw is not an object",
+                HostMessage {
+                    id: "msg_1".to_owned(),
+                    kind: "assistant".to_owned(),
+                    session_id: None,
+                    raw: serde_json::json!("assistant"),
+                },
+            ),
+        ];
+        for (label, message) in cases {
+            assert!(
+                message.assistant_evidence().is_none(),
+                "{label}: a disagreement must not be turned into evidence"
+            );
+        }
+    }
+
+    #[test]
+    fn identity_is_bounded_and_control_free() {
+        let long = "m".repeat(128);
+        let mut raw = assistant_raw();
+        raw["id"] = serde_json::json!(long);
+        assert!(
+            evidence_message(raw).assistant_evidence().is_some(),
+            "128 bytes is inside the bound"
+        );
+
+        for bad in ["m".repeat(129), "msg\n1".to_owned(), String::new()] {
+            let mut raw = assistant_raw();
+            raw["id"] = serde_json::json!(bad);
+            assert!(
+                evidence_message(raw).assistant_evidence().is_none(),
+                "{bad:?} must not be accepted as an identity"
+            );
+        }
     }
 }

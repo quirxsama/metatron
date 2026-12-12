@@ -249,3 +249,50 @@ Confirmations this closes beyond the raw HTTP probe:
 - Tokens are real and granular; `cost` is `0.0` on a paid provider again, confirming spend must stay advisory.
 
 Still unproven after this run: live interrupt through the client, recovery of an interrupted or lost session, host behaviour for `time.idle` during a busy turn, and duplicate distance under a concurrent second subscriber. None of these were frozen as verified by this turn.
+
+## 8. Routed ledger probe, OpenCode 2.5.0 on Linux
+
+`python3 scripts/check-live-ledger.py` starts a disposable loopback service
+and checks readiness without submitting a prompt. Only with explicit spend
+approval, append `--allow-paid-turn opencode-go/deepseek-v4.1-flash` to run
+the ignored `live::routed_restart` test. The probe requests no tools and
+uses a disposable linked checkout. It has no fallback route.
+
+During startup the catalog reported the model enabled before the build
+agent had a matching model. Early trials reached a failed terminal state
+with no assistant message. The supervisor now waits for both observations.
+The host also supplied variant `default` when the request omitted a variant.
+
+In the successful run the CLI archived the compiled policy, activated v4
+and previewed the primary after removing the staging copy. The probe checked
+the requested provider and model against that preview and submitted one
+prompt through the prepared checkout. After dropping the runtime, it
+observed success, reopened the checkpoint and reconciled the existing
+attempt. A further reopen showed one dispatch, no unresolved attempt and
+a completed worker. The assistant message identified the requested provider
+and model. The session was deleted; HEAD and the worktree were unchanged.
+
+This tests the transport and ledger together, not `NormalHost` authorization,
+an interrupted server, a code change or a benchmark. Neither the assistant
+identity nor requested deny rules attest upstream service or effective
+permissions. No billed amount is inferred.
+
+## 9. Interrupt a busy worker and reopen the ledger
+
+With the same explicit model approval as §8, add `--interrupt` to run
+`live::interrupt_restart` instead of the completion probe. This submits
+one prompt. The probe requires a busy session, so a turn that finishes
+before interruption is not evidence of cancellation.
+
+On OpenCode 2.5.0, Linux, the first runtime reopen reconciled the live
+attempt as resumed. The client received a positive interrupt acknowledgment
+and then independently observed terminal `interrupted` state. The second
+reopen recorded the bound worker as stopped. A third read found revision 8,
+one dispatch and no unreconciled attempt. Normal preview returned `operator`.
+There was no resubmission. The probe deleted its session and checked that
+HEAD and the worktree were unchanged.
+
+There was no matching assistant message on this interrupted turn. The
+reported zero token count does not establish zero cost. The host stayed
+online; server loss, a missing session and simultaneous workers require
+different tests.

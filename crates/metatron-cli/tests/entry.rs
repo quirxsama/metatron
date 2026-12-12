@@ -11,6 +11,9 @@ use std::{
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+#[path = "live/ledger.rs"]
+mod live;
+
 const PLAN: &str = r#"{
     "mode":"Lite", "max_parallel":1, "max_dispatches":1,
     "tasks":[{
@@ -67,6 +70,7 @@ fn private(path: &Path) {
 }
 
 struct Repo {
+    run_id: &'static str,
     _scratch: TempDir,
     source: PathBuf,
     assigned: PathBuf,
@@ -122,6 +126,7 @@ impl Repo {
         fs::write(&plan, PLAN).unwrap();
         private(&state);
         Self {
+            run_id: "entry-run",
             _scratch: scratch,
             source,
             assigned,
@@ -179,7 +184,7 @@ impl Repo {
             &self.assigned,
             &self.baseline,
             &self.state,
-            "entry-run",
+            self.run_id,
         )
     }
 }
@@ -229,6 +234,26 @@ fn validate_imports_legacy_and_rejects_invalid_inputs_without_echoing_them() {
     )
     .unwrap();
     refusal(output(cli().arg("validate").arg(fifo)), 1, "invalid_plan");
+}
+
+#[test]
+fn tui_observes_a_dirty_checkout_without_writing_or_echoing_work() {
+    let repo = Repo::new("sha256");
+    success(output(&mut repo.run("init")));
+    fs::write(repo.assigned.join("tracked.txt"), "secret-marker").unwrap();
+    let original = tree(&repo.state);
+    refusal(output(&mut repo.run("tui")), 1, "tui.terminal_required");
+    let view = success(output(
+        cli()
+            .args(["tui", "--once"])
+            .args(repo.run("status").get_args().skip(1)),
+    ));
+    assert_eq!(view["revision"], 0);
+    assert_eq!(view["tasks"][0]["id"], "build");
+    assert_eq!(view["tasks"][0]["state"], "ready");
+    assert_eq!(view["occupied"], 0);
+    assert!(!view.to_string().contains("Implement"));
+    assert_eq!(original, tree(&repo.state));
 }
 
 #[test]
@@ -1062,7 +1087,9 @@ fn normal_step_blocks_rejected_plans_before_accessing_the_host() {
 
 mod normal {
     use super::*;
-    use metatron_cli::{BoundaryRefusal, Candidate, NormalHost, run_with_host};
+    use metatron_cli::{
+        BoundaryRefusal, Candidate, JoinCandidate, JoinEvidence, NormalHost, run_with_host,
+    };
     use metatron_core::{
         lifecycle::{
             CheckObservation, CheckOutcome, Integration, ReviewObservation, ReviewOutcome,
@@ -1232,14 +1259,21 @@ mod normal {
 
         fn verification(&self, candidate: &Candidate<'_>) -> Result<Verification, BoundaryRefusal> {
             self.reviews.set(self.reviews.get() + 1);
-            let blob = format!("{}:tracked.txt", candidate.head.as_str());
+            let path = &candidate.task.writes[0];
+            let blob = format!("{}:{path}", candidate.head.as_str());
             let contents = strings(&self.repo.assigned, &["show", &blob]);
             let mut checks = vec![CheckObservation {
                 attempt: candidate.attempt.clone(),
                 artifact: candidate.head.clone(),
                 name: candidate.task.checks[0].clone(),
                 runner: "fixture-runner".into(),
-                outcome: if contents == "candidate" && self.evidence.get() != Evidence::FailedCheck
+                outcome: if contents
+                    == (if path == "docs.md" {
+                        "documented"
+                    } else {
+                        "candidate"
+                    })
+                    && self.evidence.get() != Evidence::FailedCheck
                 {
                     CheckOutcome::Passed
                 } else {
@@ -1284,6 +1318,53 @@ mod normal {
             _: u64,
         ) -> Result<(String, Verification), BoundaryRefusal> {
             Ok(("runner recovered".into(), self.verification(candidate)?))
+        }
+
+        fn verify_join(
+            &self,
+            candidate: &JoinCandidate<'_>,
+        ) -> Result<JoinEvidence, BoundaryRefusal> {
+            self.reviews.set(self.reviews.get() + 1);
+            assert_eq!(candidate.parents.len(), 2);
+            let observed = strings(candidate.root, &["rev-parse", "HEAD"]);
+            assert_eq!(candidate.head.as_str(), observed);
+            let combined = ["other.txt", "tracked.txt"].iter().all(|path| {
+                strings(candidate.root, &["show", &format!("{observed}:{path}")]) == "candidate"
+            });
+            let mut result = JoinEvidence {
+                artifact: candidate.head.clone(),
+                integrator: "join-integrator".into(),
+                runner: "join-runner".into(),
+                check: if combined {
+                    CheckOutcome::Passed
+                } else {
+                    CheckOutcome::Failed
+                },
+                check_evidence: "both blobs in merged tree".into(),
+                reviewer: "join-reviewer".into(),
+                role: Role::Sentinel,
+                review: ReviewOutcome::Accepted,
+                review_evidence: "joint review".into(),
+            };
+            match self.evidence.get() {
+                Evidence::Missing => return Err(BoundaryRefusal),
+                Evidence::FailedCheck => result.check = CheckOutcome::Failed,
+                Evidence::SelfReview => {
+                    result.reviewer = self.checked.borrow().as_ref().unwrap().0.id.to_string()
+                }
+                Evidence::WrongCommit => result.artifact = candidate.parents[0].clone(),
+                Evidence::MissingCheck => result.check_evidence.clear(),
+                Evidence::DifferentIntegration => result.reviewer = result.integrator.clone(),
+                Evidence::ChangeHead => {
+                    strings(
+                        candidate.root,
+                        &["checkout", "--detach", candidate.parents[0].as_str()],
+                    );
+                }
+                Evidence::Good => (),
+                _ => unreachable!(),
+            }
+            Ok(result)
         }
     }
 
@@ -1358,9 +1439,7 @@ mod normal {
         driver
     }
 
-    #[test]
-    fn a_verified_dependency_cannot_be_silently_lost_on_the_original_baseline() {
-        let repo = Repo::new("sha1");
+    fn chain_plan() -> Value {
         let mut plan: Value = serde_json::from_str(ROUTING_PLAN).unwrap();
         let mut dependent = plan["tasks"][0].clone();
         dependent["id"] = json!("docs");
@@ -1369,22 +1448,300 @@ mod normal {
         dependent["reads"] = json!(["tracked.txt"]);
         dependent["writes"] = json!(["docs.md"]);
         plan["tasks"].as_array_mut().unwrap().push(dependent);
-        let driver = complete_first(&repo, plan);
+        plan
+    }
+
+    #[test]
+    fn a_verified_dependency_cannot_be_silently_lost_on_the_original_baseline() {
+        let repo = Repo::new("sha1");
+        let driver = complete_first(&repo, chain_plan());
         for _ in 0..3 {
             assert_eq!(driver.step(), ExitCode::SUCCESS);
         }
         let oid = strings(&repo.assigned, &["rev-parse", "HEAD"]);
         let before = tree(&repo.state);
-        for head in [&repo.baseline, &oid] {
+        {
+            let head = &repo.baseline;
             strings(&repo.assigned, &["checkout", "--detach", head]);
             let preview = success(output(&mut repo.normal("preview")));
             assert_eq!(preview["next"], "operator");
             assert_eq!(preview["reason"], "checkout_handoff");
+            assert_eq!(preview["required_head"], oid);
             assert_eq!(preview["verified_tasks"]["build"], oid);
             assert_eq!(driver.step(), ExitCode::SUCCESS);
             assert_eq!(strings(&repo.assigned, &["rev-parse", "HEAD"]), *head);
         }
         assert_eq!(driver.prompts.get(), 1);
+        assert_eq!(tree(&repo.state), before);
+        strings(&repo.assigned, &["checkout", "--detach", &oid]);
+        let preview = success(output(&mut repo.normal("preview")));
+        assert_eq!(preview["next"], "dispatch");
+        assert_eq!(preview["task"], "docs");
+        assert_eq!(preview["base_commit"], oid);
+        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        fs::write(repo.assigned.join("docs.md"), "documented\n").unwrap();
+        commit(&repo, "docs.md");
+        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        let review = success(output(&mut repo.normal("preview")));
+        assert_eq!(review["changed_paths"], json!(["docs.md"]));
+        assert_eq!(review["base_commit"], oid);
+        for _ in 0..3 {
+            assert_eq!(driver.step(), ExitCode::SUCCESS);
+        }
+        let done = success(output(&mut repo.normal("preview")));
+        assert_eq!(done["next"], "idle");
+        assert_eq!(done["verified_tasks"]["build"], oid);
+        assert_eq!(
+            done["verified_tasks"]["docs"],
+            strings(&repo.assigned, &["rev-parse", "HEAD"])
+        );
+        assert_eq!(driver.prompts.get(), 2);
+        assert_eq!(strings(&repo.source, &["rev-parse", "HEAD"]), repo.baseline);
+    }
+
+    #[test]
+    fn joined_checkout_must_exactly_combine_both_independently_verified_tips() {
+        for format in ["sha1", "sha256"] {
+            let left = Repo::new(format);
+            let scratch = tempfile::tempdir().unwrap();
+            let right = Repo {
+                run_id: "second-run",
+                source: left.source.clone(),
+                baseline: left.baseline.clone(),
+                metadata: left.metadata.clone(),
+                assigned: scratch.path().join("second"),
+                plan: scratch.path().join("right.json"),
+                state: scratch.path().join("right-state"),
+                _scratch: scratch,
+            };
+            Repo::add_linked(&right.source, &right.assigned, &right.baseline);
+            private(&right.state);
+            let joined = right._scratch.path().join("joined");
+            Repo::add_linked(&left.source, &joined, &left.baseline);
+            let command = |action: &str| {
+                let mut cmd = cli();
+                cmd.args(["normal", action, "--source"])
+                    .arg(&left.source)
+                    .arg("--baseline")
+                    .arg(&left.baseline)
+                    .arg("--repo")
+                    .arg(&joined)
+                    .args(["--input", "entry-run"])
+                    .arg(&left.assigned)
+                    .arg(&left.state)
+                    .args(["--input", "second-run"])
+                    .arg(&right.assigned)
+                    .arg(&right.state);
+                cmd
+            };
+            let inspect = || output(&mut command("join"));
+            let first = completed(&left);
+            let mut plan: Value = serde_json::from_str(PLAN).unwrap();
+            plan["tasks"][0]["writes"] = json!(["other.txt"]);
+            fs::write(&right.plan, plan.to_string()).unwrap();
+            success(output(&mut right.run("init")));
+            let second = Driver::new(&right);
+            assert_eq!(second.step(), ExitCode::SUCCESS);
+            fs::write(right.assigned.join("other.txt"), "candidate\n").unwrap();
+            commit(&right, "other.txt");
+            second.finished.set(true);
+            assert_eq!(second.step(), ExitCode::SUCCESS);
+            second.evidence.set(Evidence::Good);
+            let a = strings(&left.assigned, &["rev-parse", "HEAD"]);
+            let b = strings(&right.assigned, &["rev-parse", "HEAD"]);
+            strings(&joined, &["checkout", "--detach", &a]);
+            strings(
+                &joined,
+                &[
+                    "-c",
+                    "user.name=Join",
+                    "-c",
+                    "user.email=j@example.invalid",
+                    "merge",
+                    "--no-edit",
+                    &b,
+                ],
+            );
+            refusal(inspect(), 1, "normal.join_not_ready");
+            for driver in [&first, &second] {
+                for _ in 0..3 {
+                    assert_eq!(driver.step(), ExitCode::SUCCESS);
+                }
+            }
+            let before = (tree(&left.state), tree(&right.state));
+            let result = success(inspect());
+            assert_eq!(
+                result["candidate"],
+                strings(&joined, &["rev-parse", "HEAD"])
+            );
+            assert_eq!(result["changed_paths"], json!(["other.txt", "tracked.txt"]));
+            assert_eq!(result["verified"], false);
+            assert_eq!(result["next"], "verify_join");
+            refusal(
+                output(&mut command("verify-join")),
+                1,
+                "normal.host_required",
+            );
+            let verify = |evidence| {
+                first.evidence.set(evidence);
+                run_with_host(
+                    command("verify-join").get_args().map(OsStr::to_owned),
+                    &first,
+                )
+            };
+            assert_eq!(verify(Evidence::Good), ExitCode::SUCCESS);
+            for invalid in [
+                Evidence::Missing,
+                Evidence::FailedCheck,
+                Evidence::SelfReview,
+                Evidence::WrongCommit,
+                Evidence::MissingCheck,
+                Evidence::DifferentIntegration,
+                Evidence::ChangeHead,
+            ] {
+                assert_eq!(verify(invalid), ExitCode::FAILURE);
+            }
+            let calls = first.reviews.get();
+            assert_eq!(verify(Evidence::Good), ExitCode::FAILURE);
+            assert_eq!(first.reviews.get(), calls);
+            strings(
+                &joined,
+                &[
+                    "checkout",
+                    "--detach",
+                    result["candidate"].as_str().unwrap(),
+                ],
+            );
+            fs::write(right.assigned.join("unexpected"), "dirty").unwrap();
+            refusal(inspect(), 1, "normal.join_not_ready");
+            fs::remove_file(right.assigned.join("unexpected")).unwrap();
+            let good = result["candidate"].as_str().unwrap();
+            for (path, contents) in [
+                ("other.txt", Some("replacement")),
+                ("unreviewed.txt", Some("extra")),
+                ("other.txt", None),
+            ] {
+                strings(&joined, &["checkout", "--detach", good]);
+                if let Some(contents) = contents {
+                    fs::write(joined.join(path), contents).unwrap();
+                    strings(&joined, &["add", path]);
+                } else {
+                    strings(&joined, &["rm", path]);
+                }
+                strings(
+                    &joined,
+                    &[
+                        "-c",
+                        "user.name=Join",
+                        "-c",
+                        "user.email=j@example.invalid",
+                        "commit",
+                        "--amend",
+                        "--no-edit",
+                    ],
+                );
+                refusal(inspect(), 1, "normal.join_mismatch");
+            }
+            // Same tree, but the second tip is not a direct parent.
+            let tree_id = strings(&joined, &["rev-parse", &format!("{good}^{{tree}}")]);
+            let wrong = strings(
+                &joined,
+                &[
+                    "-c",
+                    "user.name=Join",
+                    "-c",
+                    "user.email=j@example.invalid",
+                    "commit-tree",
+                    &tree_id,
+                    "-p",
+                    &a,
+                    "-p",
+                    &left.baseline,
+                    "-m",
+                    "wrong history",
+                ],
+            );
+            strings(&joined, &["checkout", "--detach", &wrong]);
+            refusal(inspect(), 1, "normal.join_mismatch");
+            assert_eq!(before, (tree(&left.state), tree(&right.state)));
+            assert_eq!(strings(&left.source, &["rev-parse", "HEAD"]), left.baseline);
+        }
+    }
+
+    #[test]
+    fn missing_verified_history_requires_operator_instead_of_redispatch() {
+        let repo = Repo::new("sha1");
+        let driver = complete_first(&repo, chain_plan());
+        for _ in 0..3 {
+            assert_eq!(driver.step(), ExitCode::SUCCESS);
+        }
+        let tip = strings(&repo.assigned, &["rev-parse", "HEAD"]);
+        let before = tree(&repo.state);
+        strings(&repo.assigned, &["checkout", "--detach", &repo.baseline]);
+        // Simulate an unavailable, previously verified object in the fixture.
+        let loose = repo
+            .metadata
+            .join("objects")
+            .join(&tip[..2])
+            .join(&tip[2..]);
+        fs::rename(loose, repo._scratch.path().join("missing-tip")).unwrap();
+        let preview = success(output(&mut repo.normal("preview")));
+        assert_eq!(preview["next"], "operator");
+        assert_eq!(preview["reason"], "history_unproven");
+        assert_eq!(preview["verified_history"], json!([tip]));
+        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        assert_eq!(driver.prompts.get(), 1);
+        assert_eq!(tree(&repo.state), before);
+    }
+
+    #[test]
+    fn final_handoff_distinguishes_verified_history_from_checkout_contents() {
+        let repo = Repo::new("sha256");
+        let driver = completed(&repo);
+        for _ in 0..3 {
+            assert_eq!(driver.step(), ExitCode::SUCCESS);
+        }
+        let verified = strings(&repo.assigned, &["rev-parse", "HEAD"]);
+        let before = tree(&repo.state);
+        let done = success(output(&mut repo.normal("preview")));
+        assert_eq!(done["delivery_commit"], verified);
+        fs::write(repo.assigned.join("unreviewed"), "extra").unwrap();
+        let dirty = success(output(&mut repo.normal("preview")));
+        assert_eq!(dirty["next"], "operator");
+        assert_eq!(dirty["reason"], "checkout_dirty");
+        assert_eq!(dirty["dirty_paths"], json!(["unreviewed"]));
+        assert!(dirty.get("delivery_commit").is_none());
+        assert_eq!(dirty["required_head"], verified);
+        fs::remove_file(repo.assigned.join("unreviewed")).unwrap();
+        strings(&repo.assigned, &["checkout", "--detach", &repo.baseline]);
+        let moved = success(output(&mut repo.normal("preview")));
+        assert_eq!(moved["next"], "operator");
+        assert_eq!(moved["required_head"], verified);
+        assert_eq!(moved["verified_tasks"]["build"], verified);
+        assert_eq!(tree(&repo.state), before);
+    }
+
+    #[test]
+    fn a_sibling_with_identical_tree_cannot_replace_the_verified_parent() {
+        let repo = Repo::new("sha256");
+        let driver = complete_first(&repo, chain_plan());
+        for _ in 0..4 {
+            assert_eq!(driver.step(), ExitCode::SUCCESS);
+        }
+        assert_eq!(driver.prompts.get(), 2);
+        strings(&repo.assigned, &["checkout", "--detach", &repo.baseline]);
+        fs::write(repo.assigned.join("tracked.txt"), "candidate\n").unwrap();
+        fs::write(repo.assigned.join("docs.md"), "documented\n").unwrap();
+        strings(&repo.assigned, &["add", "tracked.txt"]);
+        commit(&repo, "docs.md");
+        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        let before = tree(&repo.state);
+        refusal(
+            output(&mut repo.normal("preview")),
+            1,
+            "normal.ancestry_unproven",
+        );
+        assert_eq!(driver.step(), ExitCode::FAILURE);
         assert_eq!(tree(&repo.state), before);
     }
 
@@ -1644,6 +2001,48 @@ mod normal {
         assert_eq!(tree(&repo.state), before);
         assert_eq!(fs::read_to_string(path).unwrap(), "partial");
         assert_eq!(driver.prompts.get(), 1);
+    }
+
+    #[test]
+    fn measure_counts_a_reopened_normal_worker_once_and_refuses_a_torn_trace() {
+        use metatron_host_opencode::telemetry::TelemetryWriter;
+        let repo = routed();
+        let driver = Driver::new(&repo);
+        let path = repo.state.join("telemetry.jsonl");
+        for finished in [false, false, true] {
+            driver.finished.set(finished);
+            let mut writer = TelemetryWriter::open(&repo.state).unwrap();
+            assert_eq!(
+                metatron_cli::run_observed(
+                    repo.normal("step").get_args().map(OsStr::to_owned),
+                    &driver,
+                    &mut writer,
+                ),
+                ExitCode::SUCCESS
+            );
+            assert_eq!(writer.health().failed_writes, 0);
+        }
+        let checkpoint = fs::read(repo.state.join("checkpoint.json")).unwrap();
+        let read = || success(output(cli().arg("measure").arg(&path)));
+        let report = read();
+        assert_eq!(report["schema"], "metatron.measure/1");
+        assert_eq!(report["status"], "clean");
+        let numbers = &report["measurements"];
+        assert_eq!(numbers["attempts"], 1);
+        assert_eq!(numbers["counts"]["events"]["prompt_accepted"], 1);
+        assert_eq!(numbers["counts"]["events"]["worker_usage"], 1);
+        assert_eq!(numbers["counts"]["worker_exits"]["completed"], 1);
+        assert_eq!(numbers["flags"]["resumed"], true);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.extend_from_slice(b"{\"partial\":");
+        fs::write(&path, bytes).unwrap();
+        let torn = read();
+        assert_eq!(torn["status"], "refused");
+        assert!(torn["measurements"].is_null());
+        assert_eq!(
+            fs::read(repo.state.join("checkpoint.json")).unwrap(),
+            checkpoint
+        );
     }
 
     #[test]

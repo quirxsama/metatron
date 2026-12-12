@@ -5,7 +5,7 @@ Archangels, installed skills, dependency-aware task plans, bounded parallel exec
 independent verification. Metatron is the sole conductor; it is not a seventh worker.
 
 The [MIT-licensed](LICENSE) project has two entry points: the **Community**
-Rust workspace (`4.1.0`, source install on Linux) and the **3.0.0 portable
+Rust workspace (`4.1.0`, source install on Linux) and the **4.0.0 portable
 skill** with its Python helper. The portable install does not install or require the
 Rust binaries.
 
@@ -135,7 +135,7 @@ keep them in force. The OpenCode adapter alone does not prove this.
 
 | `next` | Meaning |
 |---|---|
-| `dispatch` | One ready task on a clean checkout at baseline. Preview shows the requested model and prompt fingerprint. Step checks the driver boundary and journal revision, then reserves before creating or prompting. |
+| `dispatch` | One ready task on a clean checkout at `base_commit`. Preview shows the requested model and prompt fingerprint. Step checks the driver boundary and journal revision, then reserves before creating or prompting. |
 | `reconcile` | Query existing attempts only, even on a dirty checkout or after policy expiry. Inspect `needs_operator` in the step response. A lost acknowledgment is never an instruction to resend. |
 | `review` | Inspect `candidate`, `changed_paths` and `stage`. Each step records at most one evidence event for this exact detached commit. |
 | `operator` | Inspect failed or stopped work, a negative observation or a required checkout handoff. No automatic retry or reset. |
@@ -159,12 +159,65 @@ failed gates. Each attempt allows at most two verification observations.
 
 Use one controller per assigned checkout. The checkout allows one open
 attempt even if the plan permits parallel work. Git observations do not
-provide confinement. `checkout_handoff` means the next task cannot safely
-start on the original baseline or current HEAD. The controller does not
-transfer commits between checkouts. For routed runs it selects only the
+provide confinement. Each successful verification advances `base_commit`
+for the next task in this checkout. The binding still uses the original
+`--baseline`. Each reviewed commit must descend from the preceding base,
+and only its new delta is checked against the current task's scopes.
+`checkout_handoff` gives the `required_head` to restore before dispatch.
+The controller never resets the tree or transfers commits between checkouts.
+For routed runs it selects only the
 primary from the [active archive](docs/design/checkpoint-v4.md#routed-dispatch).
 Do not run `routing reserve` as a preparatory step: it already consumes an
 attempt. After a failure, preview again before deciding what to do.
+
+An idle preview identifies `delivery_commit` only when the running journal
+has verified every task and the checkout is clean at the last verified tip.
+`history_unproven` means the verified commits could not be connected to the
+baseline. Preserve the journal and restore the missing history before retrying.
+
+### Check a merge from independent runs
+
+Keep each input worktree at its verified tip. Prepare a clean detached merge
+in a separate linked worktree of the same repository. Stop writers to all
+these trees and journals during inspection.
+
+```sh
+metatron normal join --source "$SOURCE" --baseline "$BASELINE" --repo "$JOINED" \
+  --input "$ID_A" "$TREE_A" "$STATE_A" --input "$ID_B" "$TREE_B" "$STATE_B"
+```
+
+Supply 2 to 10 distinct runs with the same original baseline. Where either
+run writes, their declared scopes must not overlap. The direct parents must
+be exactly the verified tips. The combined change must match the union of
+the inputs down to paths, file modes and object IDs. A squash, an extra
+edit or an omitted file fails this check.
+
+`join` reports `next: verify_join` and `verified: false`. A trusted embedding
+can call `normal verify-join` with the same arguments. Its `verify_join`
+callback must authenticate the integrator, joint acceptance runner and
+independent Sentinel reviewer for the **merge commit**. The three must be
+distinct and cannot be input workers. Both gates must pass. The command
+checks the trees and journal revisions again before returning `delivery_commit`.
+The result is a point-in-time observation. Neither command merges files,
+updates a branch or records a new decision in the input journals.
+
+### Observe work and measure recorded activity
+
+```sh
+metatron tui --source "$SOURCE" --baseline "$BASELINE" \
+  --repo "$WORKTREE" --state "$PRIVATE_DIR" --run-id "$ID"
+metatron measure "$TRACE"
+```
+
+Use `j`/`k` to navigate, `r` to reload and `q` to quit. Add `--once` after
+`tui` for a JSON snapshot. Both views work during recovery. They omit goals,
+paths and evidence bodies.
+
+An embedding can pass a `TelemetryWriter` to `metatron_cli::run_observed`
+to collect a [JSONL trace](docs/design/telemetry.md). `measure` reads that
+file offline. Check `status` before consuming the report: `refused` means
+`measurements` is null. A clean trace describes only recorded observations;
+it proves neither full coverage nor spend.
 
 ### Routing preset compilation
 
@@ -388,7 +441,7 @@ To check the installed version and notice without touching your normal skill dir
 test_home=$(mktemp -d)
 HOME="$test_home" XDG_CONFIG_HOME="$test_home/.config" sh install.sh --platforms opencode
 skill="$test_home/.config/opencode/skills/metatron"
-grep -x "  version: '3.0.0'" "$skill/SKILL.md"
+grep -x "  version: '4.0.0'" "$skill/SKILL.md"
 cmp LICENSE "$skill/LICENSE"
 ```
 

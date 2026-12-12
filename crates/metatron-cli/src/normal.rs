@@ -13,7 +13,7 @@ use metatron_core::{
     plan::{Role, Task},
     prompt::PromptMetadata,
     routing::preview::PreviewIntent,
-    runtime::Runtime,
+    runtime::{Runtime, Snapshot},
 };
 use metatron_git::Worktree;
 use metatron_host_opencode::{
@@ -22,7 +22,9 @@ use metatron_host_opencode::{
 use serde_json::json;
 use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
 
+mod join;
 mod review;
+pub use join::{JoinCandidate, JoinEvidence};
 
 const HOST_REQUIRED: Error = Error(
     "normal.host_required",
@@ -42,6 +44,8 @@ pub struct Candidate<'a> {
     pub context: &'a RunContext,
     pub task: &'a Task,
     pub attempt: &'a AttemptId,
+    /// Exact parent state for the task's scoped delta.
+    pub base: &'a ArtifactFingerprint,
     pub head: &'a ArtifactFingerprint,
 }
 
@@ -88,6 +92,13 @@ pub trait NormalHost: Host {
     ) -> Result<(String, Verification), BoundaryRefusal> {
         Err(BoundaryRefusal)
     }
+
+    /// Authenticate selection, the entire operator-defined joint acceptance
+    /// suite and an independent review for the same merge. Keep all checkouts
+    /// quiescent; never derive the acceptance command from worker content.
+    fn verify_join(&self, _: &JoinCandidate<'_>) -> Result<JoinEvidence, BoundaryRefusal> {
+        Err(BoundaryRefusal)
+    }
 }
 
 fn dispatch_error(error: DispatchError) -> Error {
@@ -101,13 +112,59 @@ fn planning(task: &Task) -> bool {
     matches!(task.role, Role::Visionary | Role::Architect)
 }
 
+pub(super) struct Checkout {
+    pub runtime: Runtime,
+    tree: Worktree,
+    head: ArtifactFingerprint,
+    state: String,
+    repo: PathBuf,
+}
+
+pub(super) fn reopen(binding: &Binding) -> Result<Checkout, Error> {
+    let source = binding.source.canonicalize().map_err(|_| GIT_BINDING)?;
+    let repo = binding.repo.canonicalize().map_err(|_| GIT_BINDING)?;
+    let (tree, head) =
+        Worktree::reopen(&source, &repo, &binding.baseline).map_err(|_| GIT_BINDING)?;
+    let (store, state, context, format) = binding.bind_state(&tree, &repo)?;
+    require_native_checkpoint(&state)?;
+    Ok(Checkout {
+        runtime: Runtime::open(store, context, format),
+        tree,
+        head,
+        state,
+        repo,
+    })
+}
+
+fn verified_steps(snapshot: &Snapshot) -> impl Iterator<Item = (&str, &ArtifactFingerprint)> {
+    snapshot
+        .events()
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Trusted(
+                TrustedAction::Verify(item)
+                | TrustedAction::Recheck {
+                    verification: item, ..
+                },
+            ) if item.outcomes_passed() => {
+                Some((item.attempt.task.as_str(), &item.review.artifact))
+            }
+            _ => None,
+        })
+}
+
 pub(super) fn command(
     mut args: impl Iterator<Item = OsString>,
     host: Option<&dyn NormalHost>,
+    writer: Option<&mut super::TelemetryWriter>,
 ) -> Result<Response, Failure> {
     let (step, recheck) = match args.next().as_deref().and_then(|arg| arg.to_str()) {
         Some("preview") => (false, None),
         Some("step") => (true, None),
+        Some("join") => return join::command(args, None).map_err(Into::into),
+        Some("verify-join") => {
+            return join::command(args, Some(host.ok_or(HOST_REQUIRED)?)).map_err(Into::into);
+        }
         Some("recheck") => {
             let sequence = args
                 .next()
@@ -119,29 +176,17 @@ pub(super) fn command(
         _ => return Err(USAGE.into()),
     };
     let binding = Binding::parse(args)?;
-    let source = binding.source.canonicalize().map_err(|_| GIT_BINDING)?;
-    let repo = binding.repo.canonicalize().map_err(|_| GIT_BINDING)?;
-    let (tree, head) =
-        Worktree::reopen(&source, &repo, &binding.baseline).map_err(|_| GIT_BINDING)?;
-    let (store, state, context, format) = binding.bind_state(&tree, &repo)?;
-    require_native_checkpoint(&state)?;
-    let mut runtime = Runtime::open(store, context, format);
+    let Checkout {
+        mut runtime,
+        tree,
+        head,
+        state,
+        repo,
+    } = reopen(&binding)?;
     let snapshot = runtime.snapshot().map_err(|_| CHECKPOINT)?;
     let run = snapshot.run();
     let plan = run.validated_plan();
-    let mut verified = BTreeMap::new();
-    for event in snapshot.events() {
-        if let EventKind::Trusted(
-            TrustedAction::Verify(item)
-            | TrustedAction::Recheck {
-                verification: item, ..
-            },
-        ) = &event.kind
-            && item.outcomes_passed()
-        {
-            verified.insert(item.attempt.task.as_str(), &item.review.artifact);
-        }
-    }
+    let verified: BTreeMap<_, _> = verified_steps(&snapshot).collect();
     let mut out = json!({
         "revision": snapshot.revision(),
         "run_id": run.context().run_id,
@@ -158,7 +203,7 @@ pub(super) fn command(
         out["next"] = json!("reconcile");
         out["attempts"] = json!(run.unreconciled());
         if step {
-            let report = reconcile(&mut runtime, host.ok_or(HOST_REQUIRED)?, None)
+            let report = reconcile(&mut runtime, host.ok_or(HOST_REQUIRED)?, writer)
                 .map_err(dispatch_error)?;
             out["revision"] = json!(report.revision);
             out["reconciled"] = report
@@ -174,6 +219,16 @@ pub(super) fn command(
         }
         return Ok(Response::Json(out));
     }
+    // Replay order, not task name or plan order, determines the inherited
+    // checkout. Never make recovery of a running worker depend on ancestry.
+    let chain: Vec<_> = verified_steps(&snapshot).map(|(_, oid)| oid).collect();
+    let Ok(tree) = tree.with_verified_chain(chain.iter().copied()) else {
+        out["next"] = json!("operator");
+        out["reason"] = json!("history_unproven");
+        out["verified_history"] = json!(chain);
+        return Ok(Response::Json(out));
+    };
+    out["base_commit"] = json!(tree.comparison_base());
     if run.occupied_slots() != 0 {
         out["next"] = json!("operator");
         if run.occupied_slots() == 1 {
@@ -189,6 +244,7 @@ pub(super) fn command(
                         context: run.context(),
                         task,
                         attempt,
+                        base: tree.comparison_base(),
                         head: &head,
                     };
                     let request = review::Request {
@@ -208,8 +264,24 @@ pub(super) fn command(
     }
 
     if verified.len() == plan.plan().tasks.len() {
-        out["next"] = json!("idle");
         out["state"] = json!(run.run_state());
+        if let Err(error) = tree.check_ready(&repo, &[], &[], false) {
+            out["next"] = json!("operator");
+            out["reason"] = match error {
+                metatron_git::Error::Dirty(paths) => {
+                    out["dirty_paths"] = json!(paths);
+                    json!("checkout_dirty")
+                }
+                _ if &head != tree.comparison_base() => json!("checkout_handoff"),
+                _ => json!("checkout_unproven"),
+            };
+            out["required_head"] = json!(tree.comparison_base());
+        } else {
+            out["next"] = json!("idle");
+            if run.run_state() == RunState::Running {
+                out["delivery_commit"] = json!(tree.comparison_base());
+            }
+        }
         return Ok(Response::Json(out));
     }
 
@@ -255,14 +327,10 @@ pub(super) fn command(
     };
     // Restoring the original baseline can make a checkout clean while
     // discarding the exact commit a dependent task needs.
-    if (!verified.is_empty() && &head != tree.baseline())
-        || task
-            .depends_on
-            .iter()
-            .any(|id| verified.get(id.as_str()).copied() != Some(tree.baseline()))
-    {
+    if !verified.is_empty() && &head != tree.comparison_base() {
         out["next"] = json!("operator");
         out["reason"] = json!("checkout_handoff");
+        out["required_head"] = json!(tree.comparison_base());
         out["task"] = json!(task.id);
         return Ok(Response::Json(out));
     }
@@ -290,7 +358,9 @@ pub(super) fn command(
         if let Some(digest) = run.routing_policy_digest() {
             verified_preview(&state, digest, plan)?;
         }
-        let report = wave.dispatch(&mut runtime, host).map_err(dispatch_error)?;
+        let report = wave
+            .dispatch_observed(&mut runtime, host, writer)
+            .map_err(dispatch_error)?;
         out["boundary"] = json!("driver_checked");
         out["revision"] = json!(report.revision);
         out["submitted"] = json!(report.reserved.len());

@@ -143,6 +143,7 @@ pub struct Worktree {
     source: Identity,
     assigned: Identity,
     baseline: ArtifactFingerprint,
+    comparison_base: ArtifactFingerprint,
 }
 
 impl Worktree {
@@ -176,6 +177,7 @@ impl Worktree {
         Ok(Self {
             source,
             assigned,
+            comparison_base: baseline.clone(),
             baseline,
         })
     }
@@ -186,6 +188,45 @@ impl Worktree {
 
     pub fn baseline(&self) -> &ArtifactFingerprint {
         &self.baseline
+    }
+
+    /// Select a serial chain from replay, without changing the original binding
+    /// or touching HEAD. Divergent histories require independent integration.
+    pub fn with_verified_chain<'a>(
+        mut self,
+        commits: impl IntoIterator<Item = &'a ArtifactFingerprint>,
+    ) -> Result<Self, Error> {
+        for commit in commits {
+            self.require_descendant(commit)?;
+            self.comparison_base = commit.clone();
+        }
+        Ok(self)
+    }
+
+    pub fn comparison_base(&self) -> &ArtifactFingerprint {
+        &self.comparison_base
+    }
+
+    /// Normal-mode handoff requires ancestry in addition to a scoped diff.
+    /// Plain inspection also supports comparisons in the reverse direction.
+    pub fn require_descendant(&self, commit: &ArtifactFingerprint) -> Result<(), Error> {
+        if commit != &self.comparison_base {
+            let root = &self.assigned.root.path;
+            let commit = oid(commit.as_str(), self.object_format())?;
+            if git(root, &["cat-file", "-t", commit.as_str()])? != b"commit\n" {
+                return Err(Unknown("expected a commit in the verified chain"));
+            }
+            git(
+                root,
+                &[
+                    "merge-base",
+                    "--is-ancestor",
+                    self.comparison_base.as_str(),
+                    commit.as_str(),
+                ],
+            )?;
+        }
+        Ok(())
     }
 
     /// Returns a lowercase SHA-256 ID for the recorded local Git binding.
@@ -245,7 +286,7 @@ impl Worktree {
         writes: &[String],
         planning: bool,
     ) -> Result<(), Error> {
-        self.observe(host_root, &self.baseline, || {
+        self.observe(host_root, &self.comparison_base, || {
             self.scopes(reads, writes, planning)
         })
     }
@@ -265,42 +306,85 @@ impl Worktree {
         let candidate = oid(candidate, self.object_format())?;
         self.observe(host_root, &candidate, || {
             self.scopes(reads, writes, planning)?;
-            let output = git(
-                &self.assigned.root.path,
-                &[
-                    "diff-tree",
-                    "--raw",
-                    "-z",
-                    "-r",
-                    "-t",
-                    "--no-renames",
-                    "--no-abbrev",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--ignore-submodules=none",
-                    "--no-commit-id",
-                    self.baseline.as_str(),
-                    candidate.as_str(),
-                    "--",
-                ],
-            )?;
-            let changes = delta(&output, self.object_format())?;
-            let mut paths: Vec<_> = changes.iter().map(|change| change.path.clone()).collect();
-            let comparison = diff_against_scopes(writes, &paths);
-            if matches!(comparison, ScopeDiff::AmbiguousCase { .. }) {
-                return Err(Unknown("ambiguous candidate scope"));
-            }
-            let comparison = if planning {
-                paths.retain(|path| !writes.contains(path));
-                diff_against_scopes(&[], &paths)
-            } else {
-                comparison
-            };
-            match comparison {
-                ScopeDiff::InScope => Ok(changes),
-                outside => Err(Error::OutOfScope(outside)),
-            }
+            let changes = self.changes(&self.comparison_base, &candidate)?;
+            check_delta(&changes, writes, planning)?;
+            Ok(changes)
         })
+    }
+
+    /// Compare a clean detached merge to the exact union of its parents'
+    /// file deltas. No merge is performed and no verification is granted.
+    pub fn inspect_join(
+        &self,
+        head: &ArtifactFingerprint,
+        parents: &[ArtifactFingerprint],
+        mut expected: Vec<Change>,
+    ) -> Result<Vec<Change>, Error> {
+        let root = &self.assigned.root.path;
+        self.observe(root, head, || {
+            let raw = git(root, &["cat-file", "commit", head.as_str()])?;
+            let mut actual = raw
+                .split(|b| *b == b'\n')
+                .take_while(|line| !line.is_empty())
+                .filter_map(|line| line.strip_prefix(b"parent "))
+                .map(|id| oid(text(id)?, self.object_format()))
+                .collect::<Result<Vec<_>, Error>>()?;
+            actual.sort();
+            if actual.len() < 2 || actual.windows(2).any(|p| p[0] == p[1]) || actual != parents {
+                return Err(Unknown("expected the sorted verified parents"));
+            }
+            expected.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+            if self.changes(&self.baseline, head)? != expected {
+                return Err(Unknown("unexpected joined delta"));
+            }
+            Ok(expected)
+        })
+    }
+
+    /// Recheck each inherited step against its own writes before exporting
+    /// the cumulative baseline delta. Inputs must be quiescent.
+    pub fn delivery_delta<'a>(
+        &self,
+        steps: impl IntoIterator<Item = (&'a ArtifactFingerprint, &'a [String], bool)>,
+    ) -> Result<Vec<Change>, Error> {
+        self.observe(&self.assigned.root.path, &self.comparison_base, || {
+            let mut base = &self.baseline;
+            for (tip, writes, planning) in steps {
+                check_delta(&self.changes(base, tip)?, writes, planning)?;
+                base = tip;
+            }
+            if base != &self.comparison_base {
+                return Err(Unknown("unmatched delivery tip"));
+            }
+            self.changes(&self.baseline, base)
+        })
+    }
+
+    fn changes(
+        &self,
+        base: &ArtifactFingerprint,
+        candidate: &ArtifactFingerprint,
+    ) -> Result<Vec<Change>, Error> {
+        let output = git(
+            &self.assigned.root.path,
+            &[
+                "diff-tree",
+                "--raw",
+                "-z",
+                "-r",
+                "-t",
+                "--no-renames",
+                "--no-abbrev",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=none",
+                "--no-commit-id",
+                base.as_str(),
+                candidate.as_str(),
+                "--",
+            ],
+        )?;
+        delta(&output, self.object_format())
     }
 
     fn observe<T>(
@@ -613,6 +697,24 @@ impl Change {
 
     pub fn after(&self) -> Option<&Entry> {
         self.after.as_ref()
+    }
+}
+
+fn check_delta(changes: &[Change], writes: &[String], planning: bool) -> Result<(), Error> {
+    let mut paths: Vec<_> = changes.iter().map(|change| change.path.clone()).collect();
+    let comparison = diff_against_scopes(writes, &paths);
+    if matches!(comparison, ScopeDiff::AmbiguousCase { .. }) {
+        return Err(Unknown("ambiguous candidate scope"));
+    }
+    let comparison = if planning {
+        paths.retain(|path| !writes.contains(path));
+        diff_against_scopes(&[], &paths)
+    } else {
+        comparison
+    };
+    match comparison {
+        ScopeDiff::InScope => Ok(()),
+        outside => Err(Error::OutOfScope(outside)),
     }
 }
 

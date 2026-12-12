@@ -811,7 +811,8 @@ fn validate_size(plan: &Plan) -> Result<(), PlanError> {
     })
 }
 
-fn conflicts(a: &Task, b: &Task) -> bool {
+/// Whether either task writes a scope the other reads or writes.
+pub fn conflicts(a: &Task, b: &Task) -> bool {
     a.writes.iter().any(|x| {
         b.writes
             .iter()

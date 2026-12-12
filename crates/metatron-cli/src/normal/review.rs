@@ -32,6 +32,15 @@ pub(super) struct Request<'a> {
 
 impl Candidate<'_> {
     fn inspect(&self, tree: &Worktree) -> Result<Vec<Change>, Error> {
+        if self.base != tree.comparison_base() {
+            return Err(MISMATCH);
+        }
+        tree.require_descendant(self.head).map_err(|_| {
+            Error(
+                "normal.ancestry_unproven",
+                "Could not establish descent from the last verified commit.",
+            )
+        })?;
         tree.inspect_candidate(
             Path::new(&self.context.worktree),
             self.head.as_str(),

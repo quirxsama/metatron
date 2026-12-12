@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "description": "Fixed files that workers must not modify, including the starter README.",
+  "files": {
+    "README.md": "5c4b81e5950ef57f64477f426401c79c298c711234b40c46df4295c043d7f54b",
+    "app/__init__.py": "3b9dff29649cfbd9259625bbe210078c82a23bf610cacfa278224ca1b2ef3314",
+    "app/report.py": "b28698ba834ab9576defb009639e8b77f792a2fdc590f916e4e2a9aa8524bc85",
+    "run_report.py": "a66c2eaa6b3c8ed00c3b8271f18b1c3fc866a2a88c1c446a0a7dc97f43168f3d"
+  }
+}

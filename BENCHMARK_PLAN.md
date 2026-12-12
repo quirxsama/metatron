@@ -30,7 +30,7 @@ These measurements cover scheduler and journal overhead only. They exclude
 host dispatch, model turns, review, integration and acceptance time. Use the
 same fixture and filesystem when comparing runtime changes.
 
-For the first end-to-end comparison, run a fixture with independent write
+For the first end-to-end comparison, use the [normal join fixture](benchmarks/normal-join/PROTOCOL.md) with independent write
 scopes, a join, and one required independent review. Compare serial execution
 with normal parallel execution before measuring a Hermes profile. Record host
 launch, execution, integration and verification separately. Count reviewer

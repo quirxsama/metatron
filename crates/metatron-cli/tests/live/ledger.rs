@@ -1,0 +1,289 @@
+//! Opt-in transport probe, deliberately not an implementation of NormalHost.
+use super::*;
+use metatron_core::{
+    lifecycle::{Checkpoint, ObjectFormat, RouteBinding, RouteIntent, WorkerExit},
+    runtime::Runtime,
+    store::CheckpointStore,
+};
+use metatron_host_opencode::{
+    Admission, ExecutionOutcome, Host, HostError, ModelRef, OpenCodeHost, PermissionEffect,
+    PermissionRule, Prompt, ReconcileOutcome, RouteTable, SessionId, SessionSpec, SessionState,
+    conductor::prepare_checkout, reconcile,
+};
+use std::{
+    cell::Cell,
+    env,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const PROVIDER: &str = "opencode-go";
+const MODEL: &str = "deepseek-v4.1-flash";
+
+struct Probe {
+    client: OpenCodeHost,
+    session: SessionId,
+    created: Cell<bool>,
+    submitted: Cell<bool>,
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        if self.created.get() {
+            let _ = self.client.interrupt(&self.session);
+            let _ = self.client.delete_session(&self.session);
+        }
+    }
+}
+
+impl Host for Probe {
+    fn create_session(&self, spec: &SessionSpec) -> Result<SessionState, HostError> {
+        assert_eq!(spec.id, self.session);
+        assert_eq!(spec.model, ModelRef::new(PROVIDER, MODEL));
+        let mut spec = spec.clone();
+        spec.agent = Some("build".into());
+        spec.permissions = vec![PermissionRule::new("*", "*", PermissionEffect::Deny)];
+        let state = self.client.create_session(&spec)?;
+        self.created.set(true);
+        // OpenCode 2.5.0 fills an omitted variant with "default".
+        if !state.model.as_ref().is_some_and(|m| {
+            m.provider_id == PROVIDER
+                && m.id == MODEL
+                && matches!(m.variant.as_deref(), None | Some("default"))
+        }) {
+            return Err(HostError::InvalidInput("unconfirmed session model"));
+        }
+        Ok(state)
+    }
+    fn set_model(&self, _: &SessionId, _: &ModelRef) -> Result<(), HostError> {
+        panic!("no model change permitted")
+    }
+    fn prompt(&self, session: &SessionId, prompt: &Prompt) -> Result<Admission, HostError> {
+        assert_eq!(session, &self.session);
+        assert!(self.created.get() && !self.submitted.replace(true));
+        self.client.prompt(session, prompt)
+    }
+    fn state(&self, session: &SessionId) -> Result<SessionState, HostError> {
+        self.client.state(session)
+    }
+}
+
+#[test]
+#[ignore = "requires a disposable loopback OpenCode 2.5.0 server and one paid model turn"]
+fn routed_restart() {
+    exercise(false);
+}
+
+#[test]
+#[ignore = "requires a disposable loopback OpenCode 2.5.0 server and one interrupted paid turn"]
+fn interrupt_restart() {
+    exercise(true);
+}
+
+fn exercise(interrupt: bool) {
+    assert_eq!(
+        env::var("METATRON_LIVE_MODEL").unwrap(),
+        format!("{PROVIDER}/{MODEL}")
+    );
+    let port = env::var("METATRON_LIVE_PORT")
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    let repo = Repo::new("sha1");
+    let selected = format!("{PROVIDER}/{MODEL}");
+    fs::write(
+        repo._scratch.path().join("opencode.json"),
+        json!({
+            "model":selected,
+            "permissions":[{"action":"*","resource":"*","effect":"deny"}],
+            "policies":[
+                {"action":"provider.use","resource":"*","effect":"deny"},
+                {"action":"provider.use","resource":PROVIDER,"effect":"allow"},
+                {"action":"tool.use","resource":"*","effect":"deny"}
+            ],
+            "agents":{
+                "build":{"model":selected}, "title":{"model":selected},
+                "summary":{"model":selected}, "compaction":{"model":selected}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let id = format!(
+        "smoke-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let goal = if interrupt {
+        "No tools or changes. Write a 300-word summary of how to organize a library."
+    } else {
+        "No tools or changes. Reply OK to this transport check."
+    };
+    let plan = PLAN.replace("Implement", goal);
+    fs::write(&repo.plan, &plan).unwrap();
+    let routing = Routing::new();
+    fs::write(&routing.plan, plan).unwrap();
+    let mut preset = routing_preset();
+    preset["models"] =
+        json!([{"id":"m-a","provider":PROVIDER,"model":MODEL,"cost_tier":"standard"}]);
+    preset["routes"][0]["fallbacks"] = json!([]);
+    preset["spend"]["max_dispatches"] = json!(1);
+    fs::write(&routing.preset, preset.to_string()).unwrap();
+    let (policy, compiled) = routing.compiled("probe.json", None);
+    success(output(&mut repo.command(
+        "init",
+        &repo.source,
+        &repo.assigned,
+        &repo.baseline,
+        &repo.state,
+        &id,
+    )));
+    let mut activate = cli();
+    activate
+        .args(["routing", "activate", "--policy"])
+        .arg(&policy)
+        .arg("--run-dir")
+        .arg(&repo.state)
+        .arg("--repo")
+        .arg(&repo.assigned)
+        .arg("--source")
+        .arg(&repo.source)
+        .arg("--baseline")
+        .arg(&repo.baseline)
+        .arg("--run-id")
+        .arg(&id);
+    success(output(&mut activate));
+    fs::remove_file(policy).unwrap();
+    let mut preview = cli();
+    preview.args(["normal", "preview"]).args(
+        repo.command(
+            "status",
+            &repo.source,
+            &repo.assigned,
+            &repo.baseline,
+            &repo.state,
+            &id,
+        )
+        .get_args()
+        .skip(1),
+    );
+    let next = success(output(&mut preview));
+    assert_eq!(next["policy_digest"], compiled["policy_digest"]);
+    assert_eq!(next["provider"], PROVIDER);
+    assert_eq!(next["model"], MODEL);
+    let routes = RouteTable::new().with(
+        "build",
+        RouteBinding {
+            provider: PROVIDER.into(),
+            model: MODEL.into(),
+            intent: RouteIntent::Primary,
+            chain_index: 0,
+        },
+    );
+    let reopen = || {
+        let store = CheckpointStore::new(&repo.state).unwrap();
+        let checkpoint: Checkpoint = store.read().unwrap();
+        assert_eq!(checkpoint.version(), 4);
+        Runtime::open(store, checkpoint.context().clone(), ObjectFormat::Sha1)
+    };
+    let client = OpenCodeHost::connect(
+        &format!("http://127.0.0.1:{port}"),
+        &env::var("OPENCODE_SERVER_PASSWORD").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(client.info().version, "2.5.0");
+    let probe = Probe {
+        client,
+        session: SessionId::parse(next["session"].as_str().unwrap()).unwrap(),
+        created: Cell::new(false),
+        submitted: Cell::new(false),
+    };
+    {
+        let mut runtime = reopen();
+        let snapshot = runtime.snapshot().unwrap();
+        let wave = prepare_checkout(&snapshot, Some(&routes)).unwrap();
+        assert_eq!(
+            wave.dispatch(&mut runtime, &probe).unwrap().reserved.len(),
+            1
+        );
+    }
+    let start = Instant::now();
+    if interrupt {
+        loop {
+            let state = probe.state(&probe.session).unwrap();
+            assert!(state.terminal_outcome().is_none(), "turn already ended");
+            if state.time.busy.is_some() && !state.is_idle() {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "no busy observation"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let mut runtime = reopen();
+        let live = reconcile(&mut runtime, &probe, None).unwrap();
+        assert_eq!(live.reconciled.len(), 1);
+        assert_eq!(live.reconciled[0].outcome, ReconcileOutcome::Resumed);
+        assert!(probe.client.interrupt(&probe.session).unwrap().confirmed());
+    }
+    let terminal = loop {
+        let state = probe.state(&probe.session).unwrap();
+        if state.terminal_outcome().is_some() {
+            break state;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "turn did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    let mut runtime = reopen();
+    assert_eq!(runtime.snapshot().unwrap().run().unreconciled().len(), 1);
+    let report = reconcile(&mut runtime, &probe, None).unwrap();
+    assert_eq!(report.reconciled.len(), 1);
+    assert_eq!(report.reconciled[0].outcome, ReconcileOutcome::Stopped);
+    let snapshot = reopen().snapshot().unwrap();
+    let run = snapshot.run();
+    assert_eq!(run.dispatches(), 1);
+    assert!(run.unreconciled().is_empty());
+    let messages = probe.client.messages(&probe.session, 16).unwrap();
+    let assistant = messages.iter().find_map(|m| m.assistant_evidence());
+    let model = assistant.as_ref().and_then(|m| m.resolved_model());
+    let matches = model.is_some_and(|m| m.id == MODEL && m.provider_id == PROVIDER);
+    probe.client.delete_session(&probe.session).unwrap();
+    probe.created.set(false);
+    println!(
+        "{}",
+        json!({"dispatches":run.dispatches(), "revision":snapshot.revision(),
+        "outcome":terminal.terminal_outcome().unwrap().as_str(), "assistant_model_matches":matches,
+        "served_model":null, "tokens":terminal.tokens.map(|t| t.total()),
+        "assistant_tokens":assistant.as_ref().and_then(|m| m.reported_tokens()).map(|t| t.total()), "deleted":true})
+    );
+    let exit = run.pending_exit("build").unwrap().1;
+    if interrupt {
+        assert_eq!(
+            terminal.terminal_outcome(),
+            Some(&ExecutionOutcome::Interrupted)
+        );
+        assert_eq!(exit, WorkerExit::Stopped);
+        assert!(model.is_none() || matches);
+        assert_eq!(success(output(&mut preview))["next"], "operator");
+    } else {
+        assert_eq!(
+            terminal.terminal_outcome(),
+            Some(&ExecutionOutcome::Succeeded)
+        );
+        assert_eq!(exit, WorkerExit::Completed);
+        assert!(matches);
+    }
+    assert_eq!(
+        strings(&repo.assigned, &["rev-parse", "HEAD"]),
+        repo.baseline
+    );
+    assert_eq!(
+        strings(&repo.assigned, &["status", "--porcelain", "--ignored"]),
+        ""
+    );
+}

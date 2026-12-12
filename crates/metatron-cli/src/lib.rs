@@ -8,8 +8,10 @@
 
 #![forbid(unsafe_code)]
 
+mod measure;
 mod normal;
-pub use normal::{BoundaryRefusal, Candidate, NormalHost};
+mod tui;
+pub use normal::{BoundaryRefusal, Candidate, JoinCandidate, JoinEvidence, NormalHost};
 
 use std::{
     ffi::OsString,
@@ -34,6 +36,7 @@ use metatron_core::{
     store::{CheckpointStore, StoreError},
 };
 use metatron_git::Worktree;
+use metatron_host_opencode::telemetry::TelemetryWriter;
 use rustix::fs::{Mode, OFlags};
 use serde_json::{Value, json};
 
@@ -44,7 +47,7 @@ struct Error(&'static str, &'static str);
 
 const USAGE: Error = Error(
     "usage",
-    "Use validate PLAN [--emit-v2|--governance], init PLAN, status, normal preview|step, normal recheck SEQUENCE, \
+    "Use validate PLAN [--emit-v2|--governance], init PLAN, status, tui [--once], measure FILE, normal preview|step, normal recheck SEQUENCE, \
      routing compile --preset PRESET --plan PLAN [--snapshot FILE] [--overrides FILE] \
      [--out FILE] [--check], routing preview --policy POLICY --plan PLAN, \
      routing activate --policy POLICY --run-dir DIR --source SOURCE --baseline FULL_OID \
@@ -52,7 +55,8 @@ const USAGE: Error = Error(
      [--intent primary|fallback|escalation] [--index N] with the same run flags, or \
      routing status --run-dir DIR --source SOURCE --baseline FULL_OID --repo ASSIGNED \
      --run-id ID. \
-     Init, status and normal require --source SOURCE --baseline FULL_OID \
+     For normal join|verify-join use --source SOURCE --baseline FULL_OID --repo JOINED and 2..10 --input RUN_ID ASSIGNED PRIVATE_DIR groups. \
+     Init, status, tui and other normal actions require --source SOURCE --baseline FULL_OID \
      --repo ASSIGNED --state PRIVATE_DIR --run-id ID.",
 );
 const INVALID_PLAN: Error = Error("invalid_plan", "Expected a bounded regular JSON plan file.");
@@ -83,18 +87,32 @@ const OUTPUT: Error = Error("output_failed", "Could not write the response.");
 /// class code (`2`, `3`, `4` or `5`) for `routing compile`. JSON responses are
 /// written to standard output and JSON refusals to standard error.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
-    invoke(args.into_iter(), None)
+    invoke(args.into_iter(), None, None)
 }
 
 /// Execute with a trusted driver supplied by the embedding binary, never by
-/// plan data or a command-line switch. Only `normal step` and an explicit
-/// `normal recheck` can call this host.
+/// plan data or a command-line switch. Only `normal step`, `normal recheck`
+/// and `normal verify-join` can call this host.
 pub fn run_with_host(args: impl IntoIterator<Item = OsString>, host: &dyn NormalHost) -> ExitCode {
-    invoke(args.into_iter(), Some(host))
+    invoke(args.into_iter(), Some(host), None)
 }
 
-fn invoke(args: impl Iterator<Item = OsString>, host: Option<&dyn NormalHost>) -> ExitCode {
-    match execute(args, host).and_then(write_response) {
+/// As [`run_with_host`], with an embedding-owned sidecar for dispatch and
+/// reconciliation. Inspect `writer.health()` separately from the exit code.
+pub fn run_observed(
+    args: impl IntoIterator<Item = OsString>,
+    host: &dyn NormalHost,
+    writer: &mut TelemetryWriter,
+) -> ExitCode {
+    invoke(args.into_iter(), Some(host), Some(writer))
+}
+
+fn invoke(
+    args: impl Iterator<Item = OsString>,
+    host: Option<&dyn NormalHost>,
+    writer: Option<&mut TelemetryWriter>,
+) -> ExitCode {
+    match execute(args, host, writer).and_then(write_response) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure::Community(Error(code, message))) => {
             let _ = write_json(
@@ -126,6 +144,7 @@ enum Response {
     Json(Value),
     /// Already-canonical bytes written verbatim plus one newline.
     Canonical(Vec<u8>),
+    Interactive,
 }
 
 /// A refusal from one command.
@@ -170,6 +189,7 @@ fn write_response(response: Response) -> Result<(), Failure> {
     let stdout = io::stdout().lock();
     match response {
         Response::Json(value) => write_json(stdout, &value),
+        Response::Interactive => Ok(()),
         Response::Canonical(bytes) => {
             let mut out = stdout;
             out.write_all(&bytes)
@@ -189,6 +209,7 @@ fn write_json(mut out: impl Write, value: &Value) -> io::Result<()> {
 fn execute(
     mut args: impl Iterator<Item = OsString>,
     host: Option<&dyn NormalHost>,
+    writer: Option<&mut TelemetryWriter>,
 ) -> Result<Response, Failure> {
     match args.next().as_deref().and_then(|arg| arg.to_str()) {
         Some("validate") => {
@@ -220,7 +241,9 @@ fn execute(
             Ok(Response::Json(binding.run(Some(plan))?))
         }
         Some("status") => Ok(Response::Json(Binding::parse(args)?.run(None)?)),
-        Some("normal") => normal::command(args, host),
+        Some("normal") => normal::command(args, host, writer),
+        Some("measure") => measure::command(args),
+        Some("tui") => tui::command(args),
         Some("routing") => routing(args),
         _ => Err(USAGE.into()),
     }

@@ -208,8 +208,8 @@ use crate::{
     client::OpenCodeHost,
     error::HostError,
     telemetry::{
-        Event as TelemetryEvent, ObservationDraft, PassOutcome, Role as TelemetryRole,
-        TelemetryWriter,
+        CostObservation, Event as TelemetryEvent, ExitState, ObservationDraft, PassOutcome,
+        Role as TelemetryRole, TelemetryWriter, TokenCounts, UnknownReason, UsageObservation,
     },
     types::{Admission, ExecutionOutcome, ModelRef, Prompt, SessionId, SessionSpec, SessionState},
 };
@@ -1070,6 +1070,16 @@ impl PreparedWave<'_> {
         runtime: &mut Runtime,
         host: &dyn Host,
     ) -> Result<WaveReport, DispatchError> {
+        self.dispatch_observed(runtime, host, None)
+    }
+
+    /// Dispatch the prepared checkout with optional observation-only telemetry.
+    pub fn dispatch_observed(
+        self,
+        runtime: &mut Runtime,
+        host: &dyn Host,
+        mut telemetry: Option<&mut TelemetryWriter>,
+    ) -> Result<WaveReport, DispatchError> {
         let current = runtime
             .snapshot()
             .map_err(|error| DispatchError::Snapshot { error })?;
@@ -1082,7 +1092,8 @@ impl PreparedWave<'_> {
         {
             return Err(DispatchError::PlanMismatch);
         }
-        self.submit(runtime, host, None)
+        let result = self.submit(runtime, host, telemetry.as_deref_mut());
+        finish_wave(runtime, telemetry, result)
     }
 
     fn submit(
@@ -1304,7 +1315,7 @@ fn emit(telemetry: &mut Option<&mut TelemetryWriter>, run_id: &str, event: Telem
     ));
 }
 
-/// A conductor observation about one attempt.
+/// A session observation or worker accounting record about one attempt.
 ///
 /// `model` carries the provider and model id the observation is about: the
 /// requested route on a spawn request, the host's resolved model on a confirmed
@@ -1318,8 +1329,14 @@ fn emit_attempt(
     let Some(writer) = telemetry.as_deref_mut() else {
         return;
     };
-    let mut draft = ObservationDraft::new(attempt.run_id.clone(), TelemetryRole::Conductor, event)
-        .with_attempt(attempt.clone());
+    let role = match event {
+        TelemetryEvent::WorkerUsage { .. } | TelemetryEvent::WorkerExit { .. } => {
+            TelemetryRole::Worker
+        }
+        _ => TelemetryRole::Conductor,
+    };
+    let mut draft =
+        ObservationDraft::new(attempt.run_id.clone(), role, event).with_attempt(attempt.clone());
     if let Some((provider, id)) = model {
         draft = draft.with_model(provider, id);
     }
@@ -1627,6 +1644,43 @@ fn reconcile_inner<H: Host + ?Sized>(
                     committed: Box::new(report),
                 });
             }
+        }
+        // Emit session totals once, after winning the terminal journal write.
+        if let Some(terminal) = state.terminal_outcome() {
+            let model = state
+                .model
+                .as_ref()
+                .map(|m| (m.provider_id.as_str(), m.id.as_str()));
+            let usage = match state.tokens.as_ref() {
+                Some(t) => UsageObservation::host_reported(
+                    TokenCounts {
+                        input: t.input,
+                        output: t.output,
+                        reasoning: t.reasoning,
+                        cache_read: t.cache_read,
+                        cache_write: t.cache_write,
+                    },
+                    CostObservation::unknown(),
+                ),
+                None => UsageObservation::unknown(UnknownReason::HostOmitted),
+            };
+            let exit = match exit_for(terminal) {
+                WorkerExit::Completed => ExitState::Completed,
+                WorkerExit::Failed => ExitState::Failed,
+                WorkerExit::Stopped => ExitState::Stopped,
+            };
+            emit_attempt(
+                &mut telemetry,
+                &attempt,
+                TelemetryEvent::WorkerUsage { usage },
+                model,
+            );
+            emit_attempt(
+                &mut telemetry,
+                &attempt,
+                TelemetryEvent::WorkerExit { exit },
+                model,
+            );
         }
         report.reconciled.push(ReconciledAttempt {
             attempt: attempt.clone(),

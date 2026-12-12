@@ -19,10 +19,11 @@ All rows are necessary for a stable 4.0.0 release. No completion claim follows s
 | Distribution | Portable ZIP, source and tested binaries with checksums, owner-reviewed Pro legal terms, retained MIT/third-party notices, installers with addressed backup/rollback cases, compliant marketplace artifacts and actual demos. Owner approval for remote publication. |
 
 **Full release gate: not qualified.** The [implementation ledger](ROADMAP.md)
-records Linux CLI and MCP observer checks, a real adapter round trip, and
-fake-host tests of journal-bound dispatch, repeated recovery, commit-bound
-reports, independent review gates and rechecks on real linked Git checkouts.
-The adapter round trip did not exercise the ledger. Live recovery, authenticated
-runner and reviewer evidence, dependency handoff, effective worker permissions,
-served-model identity and the [comparative suite](BENCHMARK_PLAN.md)
-remain unverified. The published Community build does not close these gates.
+records Linux CLI, PTY and MCP observer checks. Live routed completion
+and interruption reconciled after reopening the ledger. Real linked Git tests
+with a fake driver cover repeated recovery, commit-bound reports, bounded
+rechecks, serial handoff, exact merge inspection and joint acceptance.
+They do not establish authentication of real runners or reviewers. Host
+loss, concurrent native workers, effective permissions, served-model
+identity and the [comparative suite](BENCHMARK_PLAN.md) remain unverified.
+The published Community build does not close these gates.

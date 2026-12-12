@@ -67,6 +67,7 @@ mod auth;
 mod client;
 pub mod conductor;
 mod error;
+pub mod measure;
 mod sse;
 pub mod telemetry;
 mod transport;
@@ -91,7 +92,7 @@ pub use sse::{
 };
 pub use transport::{ConnectOptions, MAX_RESPONSE_BYTES};
 pub use types::{
-    Admission, Delivery, ExecutionOutcome, HostInfo, HostMessage, InterruptAck, ModelRef,
-    PermissionEffect, PermissionRule, Prompt, ReportedCost, SessionClock, SessionId, SessionSpec,
-    SessionState, TokenUsage,
+    Admission, AssistantMessageEvidence, Delivery, ExecutionOutcome, HostInfo, HostMessage,
+    InterruptAck, ModelRef, PermissionEffect, PermissionRule, Prompt, ReportedCost, SessionClock,
+    SessionId, SessionSpec, SessionState, TokenUsage,
 };

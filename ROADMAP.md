@@ -17,16 +17,16 @@ Mode: Orchestra, ceilings 10 concurrent workers and 40 dispatches; retries are d
 | P1I | P1H, P1S, P1B | MICHAEL | Integrate across one validated lifecycle snapshot and reservation transaction, with bounded checkpoint headroom; verify transactional concurrency and recovery | Linux: 49 workspace tests and Clippy passed; closed by P1R |
 | P1R | P1I, P1SH, P1A2, P1B-F, P1A-F | RAPHAEL | Integrated technical review, report severity and test evidence | Pass: no Critical; both Highs fixed and re-verified |
 | P1D | P1R | RAZIEL | Read-only design: Specialist Request Protocol, complexity governor and shared performance invariants | Delivered: docs/design/srp-performance.md |
-| P1P | P1R, P1D | MICHAEL | Complexity governor, event-driven overhead budgets, evidence reuse and time-aware admission; preservation tests for every gate | Started: local core overhead baseline and opt-in governor report; admission unchanged. Raw telemetry sidecar implemented (`docs/design/telemetry.md`); metrics still uncomputed |
-| P1SRP | P1R, P1D | MICHAEL | Structured specialist requests, five decisions, deduplication, bounded dispatches and durable audit | Pending |
+| P1P | P1R, P1D | MICHAEL | Complexity governor, event-driven overhead budgets, evidence reuse and time-aware admission; preservation tests for every gate | Started: normal dispatch enforces governor rejections; `measure` aggregates recorded telemetry offline. Comparative evidence, time-aware admission and overhead budgets remain open |
+| P1SRP | P1R, P1D | MICHAEL | Structured specialist requests, five decisions, deduplication, bounded dispatches and durable audit | Started: pure decision engine, bounded grants and audit replay tested. No durable runtime or specialist dispatch integration yet |
 | P2D | P0 | RAZIEL | Read-only host contract design from Phase 0 findings | Delivered; [contract](ARCHITECTURE.md#host-adapter-and-recovery), no live host probe |
-| P2A | P1R, P2D | MICHAEL | Official OpenCode SDK/API capability probe and native adapter; real Linux checks plus independently labeled mocks | Linux: 68 adapter tests, Clippy, rustdoc; live round trip passed. One ledger-bound dispatch wave and host-view reconciliation of fenced or ambiguous spawns implemented and fake-host verified; live interrupt and recovery unproven |
+| P2A | P1R, P2D | MICHAEL | Official OpenCode SDK/API capability probe and native adapter; real Linux checks plus independently labeled mocks | Linux: OpenCode 2.5.0 routed completion and busy-worker interruption reconciled after runtime reopen. Effective permissions, server loss and upstream identity unproven |
 | P2B-D | P1B, P1H | RAZIEL | Design the local Git trust boundary and fixture coverage without mutating projects | Delivered; [contract](ARCHITECTURE.md#local-git-inspection), no fixtures run |
 | P2B | P1R, P2B-D | MICHAEL | Project binding, Git worktree isolation/inspection, scope checks and recovery; dirty worktree and symlink cases | Delivered: core `583be0f` and independently verified Git consumer `8b16e21`; inspection is not a sandbox |
 | P2C-D | P1B, P2D | RAZIEL | Specify stdio negotiation and channel-bound authorization before coding | Delivered; [contract](ARCHITECTURE.md#local-mcp), no host probe |
 | P2C | P1R, P2C-D | MICHAEL | Local MCP, tool authorization and protocol tests; mutation cannot fake host observations | Delivered: independently verified; live OpenCode 2.5.0 observer discovery in both protocol families |
-| P3A | P2A, P2B | MICHAEL | Portable v4 skill, profile and specialist contracts, named activation, manual model configuration and migration/install path | Pending |
-| P3B | P2A, P2C | MICHAEL | CLI/TUI using runtime projections; JSON errors, keyboard and resize verification | Pending |
+| P3A | P2A, P2B | MICHAEL | Portable v4 skill, profile and specialist contracts, named activation, manual model configuration and migration/install path | Started: [portable contract](metatron/references/portable-v4.md), six-role fixtures and installer checks. Host behavior parity remains open |
+| P3B | P2A, P2C | MICHAEL | CLI/TUI using runtime projections; JSON errors, keyboard and resize verification | Started: read-only TUI, JSON snapshot and PTY keyboard/resize/restoration checks on Linux. Native dispatch driver remains open |
 | P4 | P1R, P4D | RAZIEL → MICHAEL | Separate private build and core pin, project memory, routing compiler, MIR and budget decisions; isolation, determinism and edition parity tests | Started: Pro budget and memory MVP, offline MIR tested against Community policy output, and separate Pro package verified from clean checkouts with an exact public Community pin. Opt-in checkpoint v4 journals activation and routed reservations. `dispatch_routed_wave` sends the requested route on create; the host's resolved echo does not prove the served model. Served-model proof remains open |
 | P4D | P1R | RAZIEL | Read-only design: routing preset compiler, MIR registry/policies, recompile triggers and cost separation | Delivered: docs/design/routing-mir.md |
 | P5 | P4, P2A, P2B, P1P | MICHAEL | Hermes profiles on the optimized shared core, risk hard gates and swarm; controlled benchmark evidence | Started: Community keeps the profile rules (fixed review gate, spec resolution, refusal codes) and bounded swarm admission; the three knob bundles and their canonical digest ship from the Pro crate `metatron-pro-hermes` (R5 split); not activated; conductor wiring and benchmark evidence pending |
@@ -39,8 +39,8 @@ Milestone owners above denote the accountable implementation/review handoff, not
 
 ### Next decision: can normal mode deliver a verified result?
 
-The main table has 20 delivered milestones, four in progress (P1P, P2A, P4,
-P5) and six pending. These are unweighted rows, including design work.
+The main table has 20 delivered milestones, seven in progress (P1P, P1SRP,
+P2A, P3A, P3B, P4, P5) and three pending. These are unweighted rows, including design work.
 The prompt branch and [release gates](ACCEPTANCE_CRITERIA.md) are separate.
 
 1. **Exercised offline:** [normal preview and step](README.md#normal-mode-one-decision-per-checkout)
@@ -53,13 +53,20 @@ The prompt branch and [release gates](ACCEPTANCE_CRITERIA.md) are separate.
    and SHA-256 fixtures the driver supplied a worker report, independent
    candidate selection and verification evidence for one commit. Tests cover
    competing reports, HEAD changes, self-review and explicit, bounded rechecks.
-2. **Next:** carry verified dependencies into the next assigned checkout.
-   Normal mode currently stops at `checkout_handoff` rather than resetting or
-   merging. Prove effective host permissions and evidence provenance for
-   the native driver separately from requested rules, then run an approved
-   ledger-bound integration smoke. The standalone CLI has no such driver.
-   A session model echo cannot establish which upstream model served a turn.
-3. Apply the [normal-mode comparison](BENCHMARK_PLAN.md#normal-mode-decision)
+   Two consecutive tasks on the same checkout inherit the last verified
+   commit. Rollback stops before launch and a sibling history fails review.
+   [Join inspection](README.md#check-a-merge-from-independent-runs) checks
+   distinct input journals, scopes, exact parents and combined delta.
+   The trusted driver gate additionally requires merge-specific joint
+   acceptance and independent review. Driver evidence is synthetic in tests.
+2. **Exercised live:** the [routed transport probes](docs/probes/opencode-sdk-1.19.3.md)
+   reconciled completion and interruption after runtime reopen, each with
+   one dispatch. Only the completed turn had a matching assistant message.
+   Upstream identity and costs are unknown.
+3. **Next:** establish effective permissions and evidence provenance for a
+   native driver. Exercise server loss and concurrent workers separately.
+   The standalone CLI refuses to self-authorize either dispatch or verification.
+4. Apply the [normal-mode comparison](BENCHMARK_PLAN.md#normal-mode-decision)
    before optimizing Hermes or building a dashboard around the event stream.
 
 ### Historical dispatch ledger
@@ -95,7 +102,7 @@ Deferred review findings, recorded rather than fixed: `SettleFailure.worktree` h
 This is an additive DAG branch. [Audit, design and acceptance plan](docs/design/prompt-architecture.md).
 `PROMPT-*` IDs are distinct from the original `P0`–`P8` milestones. MIR registry and activation
 continue on P4 independently. A live run that uses the new contract must pass its host
-preflight. The first ledger-bound live wave remains an approval-gated integration smoke,
+preflight. The ledger-bound transport probes are integration checks,
 separate from the comparison below.
 
 | ID | Depends on | Owner | Deliverable and acceptance | Status |

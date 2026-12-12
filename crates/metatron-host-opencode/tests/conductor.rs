@@ -1559,7 +1559,21 @@ fn reconcile_writes_the_observed_session_state() {
         .iter()
         .map(|observation| observation.event.kind())
         .collect();
-    assert_eq!(kinds, ["session_observed", "reconcile_finished"]);
+    assert_eq!(
+        kinds,
+        [
+            "session_observed",
+            "worker_usage",
+            "worker_exit",
+            "reconcile_finished"
+        ]
+    );
+    for record in &telemetry.observations[1..3] {
+        assert_eq!(record.attempt_id.as_ref(), Some(&attempt));
+        assert_eq!(record.role, metatron_host_opencode::telemetry::Role::Worker);
+    }
+    assert!(matches!(&telemetry.observations[1].event,
+        TelemetryEvent::WorkerUsage { usage } if usage.tokens.is_none()));
     let TelemetryEvent::SessionObserved { state } = &telemetry.observations[0].event else {
         panic!("expected a session observation");
     };
