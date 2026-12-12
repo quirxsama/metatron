@@ -29,7 +29,7 @@
 //!   field) reproduces the value.
 //! - `plan_digest` hashes the canonical form of the validated plan's full v2
 //!   wire document — every plan field, every task field, plan task order — and
-//!   not a manifest of it. [`plan_value`] mirrors the serialised shape field for
+//!   not a manifest of it. `plan_value` mirrors the serialised shape field for
 //!   field; a test proves it equal to the canonicalized
 //!   `serde_json::to_value(plan.plan())`.
 //! - `preset_digest` hashes the canonical form of the parsed preset document

@@ -1,9 +1,6 @@
 //! One wave from an admitted batch to real host work.
 //!
-//! This module is the conductor's first effectful step. Until now nothing drove
-//! [`OpenCodeHost`]: the CLI and the MCP server only read status, and
-//! [`Runtime::reserve`] had no production caller. [`dispatch_wave`] closes that
-//! gap for exactly one wave and stops: it does not schedule a second wave, does
+//! [`dispatch_wave`] submits exactly one wave and stops: it does not schedule a second wave, does
 //! not follow a turn to its terminal state, does not verify, report, integrate or
 //! release anything, and never retries. [`dispatch_routed_wave`] is the same loop
 //! under an activated policy: it reserves through [`Runtime::reserve_routed`] and
@@ -54,12 +51,9 @@
 //!
 //! # Caller contract
 //!
-//! `plan` must be the plan the run was created from. A run exposes its plan only
-//! through its journal, so the conductor cannot re-derive it, and the caller
-//! that created the run is the only holder. A mismatched value cannot corrupt
-//! the journal — `reserve` re-validates every task against the run's own plan and
-//! refuses what it does not know — but it would make the admission decision read
-//! a different plan than the one being dispatched.
+//! The profile-based entry points compare the entire normalized `plan` with
+//! the journal before admission. [`prepare_checkout`] uses the journal directly
+//! and caps the wave at one attempt for the assigned Git checkout.
 //!
 //! `profile` must have been resolved for that same plan; only
 //! [`ResolvedProfile::target_parallel`] is read here. `reserve` is the number of
@@ -95,16 +89,14 @@
 //!    three reasons stay reachable for a caller-supplied ready list and are
 //!    reported unchanged; the report never invents one.
 //! 5. **Session identity.** The session id is `SessionId::for_attempt` of the
-//!    reservation's attempt, so re-running the same wave reattaches to the same
-//!    host session instead of creating a second one (create is idempotent by
-//!    id). The id returned to the caller is the requested id:
-//!    `create_session` already proves the host returned the session that was
-//!    asked for, in the requested directory.
+//!    reservation's attempt. Recovery looks up that ID without repeating
+//!    create or prompt. An unexpected ID or checkout at create stops the wave.
 //! 6. **Session directory.** The run's own worktree from `RunContext`, so a task
 //!    can only be prompted inside the checkout the run was bound to.
 //! 7. **Model.** `SessionSpec::model` is mandatory. An unrouted wave receives no
 //!    route, so it sends [`DEFAULT_MODEL_ID`] with the run's backend as the
-//!    provider: the host resolves that id to its own default. A routed wave
+//!    provider, except that [`prepare_checkout`] uses `opencode` because the
+//!    Git binding identifies a checkout, not a provider. A routed wave
 //!    ([`dispatch_routed_wave`]) sends the frozen `provider`/`model` of the
 //!    task's [`RouteBinding`] and reserves through
 //!    [`Runtime::reserve_routed`], so the journal records the same route in the
@@ -116,23 +108,16 @@
 //!    permission rules is a decision the design does not make. The consequence is
 //!    explicit: a host that asks for permission will wait, because this one-wave
 //!    loop answers no prompt.
-//! 9. **Prompt.** Built from the task alone — id, role, goal, write scopes and
-//!    checks — so the same plan, profile and run state produce the same bytes.
-//!    Read scopes are not in the prompt: they are not a permission, and a read
-//!    outside them is not a violation.
+//! 9. **Prompt.** The shared compiler includes the role contract, protocol,
+//!    run ID, task and approvals. The prepared bytes and their fingerprint
+//!    travel together through submission. Declared scopes do not grant access.
 //! 10. **Bound.** Every admitted prompt is prepared up front. If any exceeds
 //!     [`MAX_PROMPT_BYTES`] (8 KiB of UTF-8), the whole wave is refused before
 //!     its first reservation or host call.
-//! 11. **Reconciliation identity.** `WorkerIdentity::handle` is the session id the
-//!     host reports and `actor` is the run's backend, the same string this module
-//!     sends as the model provider. The pair is derived from the host's answer,
-//!     never claimed by a worker. Core defines `ReconcileStopped` for a
-//!     previously unbound reservation — `Run::bind` refuses a second identity —
-//!     and this pass may not emit a bare `Terminal`, so a fenced attempt that was
-//!     already resumed and later reports a terminal outcome is refused by the
-//!     journal and returned as `DispatchError::Reconcile` instead of being
-//!     settled on a guess. That is the one state this pass leaves unrecorded even
-//!     though the host answered.
+//! 11. **Reconciliation identity.** The observed session ID and directory must
+//!     match the attempt and checkout. The actor is the run's backend. Only an
+//!     unbound attempt uses `ReconcileStopped`; a resumed worker uses `Terminal`
+//!     with the same identity, which core checks against its existing binding.
 //! 12. **Candidate classification.** `Run` exposes no public accessor for the
 //!     ambiguous, bound or terminal flags, so candidates are classified from the
 //!     recorded events: a spawn is ambiguous when `SpawnAmbiguous` is recorded,
@@ -189,7 +174,7 @@
 //! confirmed terminal outcome, resumes a live session, or writes nothing and
 //! returns an [`OperatorNeed`] because the host cannot be consulted or its answer
 //! cannot be told apart from "never started". It never emits `Retry`, `Verify`,
-//! `Integrate`, `Terminal`, `SettleFailure`: host completion is an observation,
+//! `Integrate` or `SettleFailure`: host completion is an observation,
 //! not evidence of a result.
 //!
 //! # Bounds
@@ -207,15 +192,16 @@ use std::{
 
 use metatron_core::{
     lifecycle::{
-        AttemptId, EventKind, RouteBinding, Run, TaskState, TrustedAction, WorkerExit,
-        WorkerIdentity,
+        AttemptId, EventKind, RouteBinding, Run, TaskState, TerminalObservation, TrustedAction,
+        WorkerExit, WorkerIdentity,
     },
-    plan::ValidatedPlan,
+    plan::{Task, ValidatedPlan},
+    prompt::PromptMetadata,
     routing::{
         profile::ResolvedProfile,
         swarm::{self, Held},
     },
-    runtime::{Attestation, Revision, Runtime, RuntimeError},
+    runtime::{Attestation, Revision, Runtime, RuntimeError, Snapshot},
 };
 
 use crate::{
@@ -495,6 +481,8 @@ pub enum OperatorReason {
     /// The host could not be consulted, so nothing about the attempt is known.
     /// The fence stays and no write is attempted.
     HostUnavailable,
+    /// The observed session ID or checkout does not match this reservation.
+    SessionMismatch,
     /// The host's answer cannot be told apart from "never started" and "finished
     /// without a settlement" — for example an idle session with no outcome. The
     /// pass writes nothing rather than settling or resuming on a guess.
@@ -510,6 +498,7 @@ impl OperatorReason {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::HostUnavailable => "host_unavailable",
+            Self::SessionMismatch => "session_mismatch",
             Self::AmbiguousOutcome => "ambiguous_outcome",
             Self::AmbiguityUnrecorded => "ambiguity_unrecorded",
         }
@@ -910,67 +899,108 @@ fn dispatch_wave_inner(
     selection: WaveSelection<'_>,
     telemetry: Option<&mut TelemetryWriter>,
 ) -> Result<WaveReport, DispatchError> {
-    let routes = selection.routes;
-    // Everything the admission decision needs, read from one snapshot and
-    // released before the first write.
-    let (wave, revision, worktree, backend, run_id) = {
-        let snapshot = runtime
-            .snapshot()
-            .map_err(|error| DispatchError::Snapshot { error })?;
-        let run = snapshot.run();
-        if plan.plan() != run.validated_plan().plan() {
-            return Err(DispatchError::PlanMismatch);
-        }
-        let mut ready = run.ready();
-        if let Some(task) = selection.exclude_task {
-            let mut excluded = BTreeSet::from([task]);
-            loop {
-                let count = excluded.len();
-                for task in &plan.plan().tasks {
-                    if task
-                        .depends_on
-                        .iter()
-                        .any(|id| excluded.contains(id.as_str()))
-                    {
-                        excluded.insert(task.id.as_str());
-                    }
-                }
-                if count == excluded.len() {
-                    break;
+    let snapshot = runtime
+        .snapshot()
+        .map_err(|error| DispatchError::Snapshot { error })?;
+    let run = snapshot.run();
+    if plan.plan() != run.validated_plan().plan() {
+        return Err(DispatchError::PlanMismatch);
+    }
+    let wave = admit(
+        run,
+        profile.target_parallel(),
+        reserve,
+        selection.exclude_task,
+    );
+    let prepared = prepare(&snapshot, wave, selection.routes, &run.context().backend)?;
+    prepared.submit(runtime, host, telemetry)
+}
+
+fn admit(run: &Run, target: usize, reserve: usize, exclude_task: Option<&str>) -> swarm::Wave {
+    let plan = run.validated_plan();
+    let mut ready = run.ready();
+    if let Some(task) = exclude_task {
+        let mut excluded = BTreeSet::from([task]);
+        loop {
+            let count = excluded.len();
+            for task in &plan.plan().tasks {
+                if task
+                    .depends_on
+                    .iter()
+                    .any(|id| excluded.contains(id.as_str()))
+                {
+                    excluded.insert(task.id.as_str());
                 }
             }
-            ready.retain(|id| !excluded.contains(id));
+            if count == excluded.len() {
+                break;
+            }
         }
-        let active = tasks_where(plan, run, |state| {
-            matches!(
-                state,
-                TaskState::Running | TaskState::Reported | TaskState::Integrated
-            )
-        });
-        let verified = tasks_where(plan, run, |state| state == TaskState::Verified);
-        let slots = plan
-            .plan()
-            .max_parallel
-            .saturating_sub(run.occupied_slots());
-        let budget_left = plan.plan().max_dispatches.saturating_sub(run.dispatches());
-        let wave = swarm::admit(
-            plan,
-            &ready,
-            &active,
-            &verified,
-            slots,
-            profile.target_parallel(),
-            budget_left,
-            reserve,
-        );
-        (
-            wave,
-            snapshot.revision(),
-            run.context().worktree.clone(),
-            run.context().backend.clone(),
-            run.context().run_id.clone(),
+        ready.retain(|id| !excluded.contains(id));
+    }
+    let active = tasks_where(plan, run, |state| {
+        matches!(
+            state,
+            TaskState::Running | TaskState::Reported | TaskState::Integrated
         )
+    });
+    let verified = tasks_where(plan, run, |state| state == TaskState::Verified);
+    let slots = plan
+        .plan()
+        .max_parallel
+        .saturating_sub(run.occupied_slots());
+    let budget_left = plan.plan().max_dispatches.saturating_sub(run.dispatches());
+    swarm::admit(
+        plan,
+        &ready,
+        &active,
+        &verified,
+        slots,
+        target,
+        budget_left,
+        reserve,
+    )
+}
+
+struct PreparedTask<'a> {
+    task: &'a Task,
+    spec: SessionSpec,
+    prompt: Prompt,
+    metadata: PromptMetadata,
+    route: Option<RouteBinding>,
+}
+
+/// A checkout-bound submission. The host driver can inspect, but cannot
+/// substitute, the envelopes and prompt fingerprints before committing.
+pub struct PreparedWave<'a> {
+    snapshot: &'a Snapshot,
+    tasks: Vec<PreparedTask<'a>>,
+    held: Vec<Held>,
+}
+
+/// One assigned checkout has one writer/observer slot, even for disjoint tasks.
+/// A Git binding is the journal actor, never an OpenCode provider ID.
+pub fn prepare_checkout<'a>(
+    snapshot: &'a Snapshot,
+    routes: Option<&RouteTable>,
+) -> Result<PreparedWave<'a>, DispatchError> {
+    let run = snapshot.run();
+    let wave = if run.occupied_slots() == 0 {
+        admit(run, 1, 0, None)
+    } else {
+        swarm::Wave::default()
     };
+    prepare(snapshot, wave, routes, "opencode")
+}
+
+fn prepare<'a>(
+    snapshot: &'a Snapshot,
+    wave: swarm::Wave,
+    routes: Option<&RouteTable>,
+    default_provider: &str,
+) -> Result<PreparedWave<'a>, DispatchError> {
+    let run = snapshot.run();
+    let plan = run.validated_plan();
 
     // A routed wave must cover every task it is about to admit. Checked before
     // the first write so a missing route leaves the journal untouched instead of
@@ -995,74 +1025,236 @@ fn dispatch_wave_inner(
                 .iter()
                 .find(|task| task.id == *task_id)
                 .expect("admission only returns ids it found in the plan");
-            metatron_core::prompt::compile(&run_id, task, &plan.plan().approvals)
-                .map(|(text, metadata)| (task_id, Prompt::text(text), metadata))
+            let route = routes.and_then(|table| table.binding(task_id)).cloned();
+            let model = match &route {
+                Some(binding) => ModelRef::new(binding.provider.clone(), binding.model.clone()),
+                None => ModelRef::new(default_provider, DEFAULT_MODEL_ID),
+            };
+            let attempt = run
+                .next_attempt(task_id)
+                .expect("admitted task has an attempt left");
+            let session = SessionId::for_attempt(&attempt);
+            let spec = session_spec(&session, &run.context().worktree, model, task_id);
+            metatron_core::prompt::compile(&run.context().run_id, task, &plan.plan().approvals)
+                .map(|(text, metadata)| PreparedTask {
+                    task,
+                    spec,
+                    prompt: Prompt::text(text),
+                    metadata,
+                    route,
+                })
                 .map_err(|error| DispatchError::PromptTooLarge {
                     task: task_id.clone(),
                     bytes: error.bytes,
                 })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let mut revision = revision;
-    let mut reserved = Vec::with_capacity(wave.admitted().len());
-    let mut telemetry = telemetry;
+    Ok(PreparedWave {
+        snapshot,
+        tasks: prepared,
+        held: wave.held().to_vec(),
+    })
+}
 
-    emit(
-        &mut telemetry,
-        &run_id,
-        TelemetryEvent::DispatchWaveStarted {
-            admitted: wave.admitted().len(),
-        },
-    );
+impl PreparedWave<'_> {
+    pub fn tasks(&self) -> impl Iterator<Item = (&Task, &SessionSpec, &PromptMetadata)> {
+        self.tasks
+            .iter()
+            .map(|entry| (entry.task, &entry.spec, &entry.metadata))
+    }
 
-    for (task_id, prompt, prompt_metadata) in prepared {
-        // The pre-check above proves every admitted task has a binding when the
-        // wave is routed.
-        let route = routes.map(|routes| {
-            routes
-                .binding(task_id)
-                .expect("a routed wave pre-checks every admitted task")
-        });
-
-        let committed = match route {
-            Some(binding) => runtime.reserve_routed(revision, task_id, binding.clone()),
-            None => runtime.reserve(revision, task_id),
+    /// Submit exactly the inspected envelope. Check the binding as well as
+    /// revision: unrelated journals can have the same event count.
+    pub fn dispatch(
+        self,
+        runtime: &mut Runtime,
+        host: &dyn Host,
+    ) -> Result<WaveReport, DispatchError> {
+        let current = runtime
+            .snapshot()
+            .map_err(|error| DispatchError::Snapshot { error })?;
+        let run = current.run();
+        let expected = self.snapshot.run();
+        if run.context() != expected.context()
+            || run.validated_plan().plan() != expected.validated_plan().plan()
+            || run.events() != expected.events()
+            || current.revision() != self.snapshot.revision()
+        {
+            return Err(DispatchError::PlanMismatch);
         }
-        .map_err(|error| DispatchError::Reserve {
-            task: task_id.clone(),
-            error,
-            reserved: reserved.clone(),
-        })?;
-        revision = committed.revision;
+        self.submit(runtime, host, None)
+    }
 
-        let session = SessionId::for_attempt(&committed.value.attempt);
-        let attempt = committed.value.attempt.clone();
-        let model = match route {
-            Some(binding) => ModelRef::new(binding.provider.clone(), binding.model.clone()),
-            None => ModelRef::new(backend.clone(), DEFAULT_MODEL_ID),
-        };
-        let spec = session_spec(&session, &worktree, model, task_id);
+    fn submit(
+        self,
+        runtime: &mut Runtime,
+        host: &dyn Host,
+        telemetry: Option<&mut TelemetryWriter>,
+    ) -> Result<WaveReport, DispatchError> {
+        let run_id = &self.snapshot.run().context().run_id;
+        let mut revision = self.snapshot.revision();
+        let mut reserved = Vec::with_capacity(self.tasks.len());
+        let mut telemetry = telemetry;
 
-        emit_attempt(
+        emit(
             &mut telemetry,
-            &attempt,
-            TelemetryEvent::SpawnRequested {
-                session: session.to_string(),
+            run_id,
+            TelemetryEvent::DispatchWaveStarted {
+                admitted: self.tasks.len(),
             },
-            route.map(|binding| (binding.provider.as_str(), binding.model.as_str())),
         );
-        let started = Instant::now();
-        let created = match host.create_session(&spec) {
-            Ok(state) => state,
-            Err(error) => {
+
+        for entry in self.tasks {
+            let task_id = &entry.task.id;
+            let spec = entry.spec;
+            let prompt = entry.prompt;
+            let route = entry.route.as_ref();
+
+            let committed = match route {
+                Some(binding) => runtime.reserve_routed(revision, task_id, binding.clone()),
+                None => runtime.reserve(revision, task_id),
+            }
+            .map_err(|error| DispatchError::Reserve {
+                task: task_id.clone(),
+                error,
+                reserved: reserved.clone(),
+            })?;
+            revision = committed.revision;
+
+            let session = SessionId::for_attempt(&committed.value.attempt);
+            let attempt = committed.value.attempt.clone();
+
+            emit_attempt(
+                &mut telemetry,
+                &attempt,
+                TelemetryEvent::SpawnRequested {
+                    session: session.to_string(),
+                },
+                route.map(|binding| (binding.provider.as_str(), binding.model.as_str())),
+            );
+            let started = Instant::now();
+            let created = match host.create_session(&spec).and_then(|state| {
+                if state.id != session.as_str()
+                    || state.directory.as_deref().map(std::path::Path::new)
+                        != Some(std::path::Path::new(&spec.directory))
+                {
+                    return Err(HostError::protocol(
+                        "unexpected session identity or checkout",
+                    ));
+                }
+                Ok(state)
+            }) {
+                Ok(state) => state,
+                Err(error) => {
+                    emit_attempt(
+                        &mut telemetry,
+                        &attempt,
+                        TelemetryEvent::SpawnAmbiguous {
+                            session: session.to_string(),
+                            elapsed_ns: elapsed(started),
+                        },
+                        route.map(|binding| (binding.provider.as_str(), binding.model.as_str())),
+                    );
+                    let ambiguity = record_spawn_ambiguity(runtime, revision, &attempt);
+                    return Err(DispatchError::Host {
+                        task: task_id.clone(),
+                        session: Some(session),
+                        error,
+                        ambiguity,
+                        reserved,
+                    });
+                }
+            };
+
+            // The create answer is the only model identity the host exposes. For a
+            // routed task it is checked before the prompt: a different model would
+            // run the task on a route the policy did not freeze.
+            let route_dispatch = match route {
+                Some(binding) => Some(RouteDispatch {
+                    binding: binding.clone(),
+                    evidence: match created.model.as_ref() {
+                        Some(resolved)
+                            if resolved.provider_id == binding.provider
+                                && resolved.id == binding.model =>
+                        {
+                            RouteEvidence::Resolved(resolved.clone())
+                        }
+                        Some(resolved) => {
+                            let error = HostError::protocol(format!(
+                                "the host resolved model {}/{} for a route that requested {}/{}",
+                                resolved.provider_id, resolved.id, binding.provider, binding.model
+                            ));
+                            // The session exists, so this is not an unsettled
+                            // spawn; it is an attempt that must not be prompted.
+                            // `SpawnAmbiguous` is the only fence core offers, and
+                            // the error carries the real cause.
+                            emit_attempt(
+                                &mut telemetry,
+                                &attempt,
+                                TelemetryEvent::SpawnAmbiguous {
+                                    session: session.to_string(),
+                                    elapsed_ns: elapsed(started),
+                                },
+                                Some((binding.provider.as_str(), binding.model.as_str())),
+                            );
+                            let ambiguity = record_spawn_ambiguity(runtime, revision, &attempt);
+                            return Err(DispatchError::Host {
+                                task: task_id.clone(),
+                                session: Some(session),
+                                error,
+                                ambiguity,
+                                reserved,
+                            });
+                        }
+                        None => RouteEvidence::Unreported,
+                    },
+                }),
+                None => None,
+            };
+            let observed = route_dispatch
+                .as_ref()
+                .and_then(|dispatch| dispatch.evidence.model())
+                .map(|model| (model.provider_id.as_str(), model.id.as_str()));
+
+            emit_attempt(
+                &mut telemetry,
+                &attempt,
+                TelemetryEvent::SpawnConfirmed {
+                    session: session.to_string(),
+                    elapsed_ns: elapsed(started),
+                },
+                observed,
+            );
+
+            emit_attempt(
+                &mut telemetry,
+                &attempt,
+                TelemetryEvent::PromptRequested {
+                    session: session.to_string(),
+                },
+                observed,
+            );
+            let started = Instant::now();
+            let admission = host.prompt(&session, &prompt).and_then(|ack| {
+                if ack.id.trim().is_empty()
+                    || ack
+                        .session_id
+                        .as_deref()
+                        .is_some_and(|id| id != session.as_str())
+                {
+                    return Err(HostError::protocol("invalid prompt admission identity"));
+                }
+                Ok(ack)
+            });
+            if let Err(error) = admission {
                 emit_attempt(
                     &mut telemetry,
                     &attempt,
-                    TelemetryEvent::SpawnAmbiguous {
+                    TelemetryEvent::PromptAmbiguous {
                         session: session.to_string(),
                         elapsed_ns: elapsed(started),
                     },
-                    route.map(|binding| (binding.provider.as_str(), binding.model.as_str())),
+                    observed,
                 );
                 let ambiguity = record_spawn_ambiguity(runtime, revision, &attempt);
                 return Err(DispatchError::Host {
@@ -1073,120 +1265,31 @@ fn dispatch_wave_inner(
                     reserved,
                 });
             }
-        };
-
-        // The create answer is the only model identity the host exposes. For a
-        // routed task it is checked before the prompt: a different model would
-        // run the task on a route the policy did not freeze.
-        let route_dispatch = match route {
-            Some(binding) => Some(RouteDispatch {
-                binding: binding.clone(),
-                evidence: match created.model.as_ref() {
-                    Some(resolved)
-                        if resolved.provider_id == binding.provider
-                            && resolved.id == binding.model =>
-                    {
-                        RouteEvidence::Resolved(resolved.clone())
-                    }
-                    Some(resolved) => {
-                        let error = HostError::protocol(format!(
-                            "the host resolved model {}/{} for a route that requested {}/{}",
-                            resolved.provider_id, resolved.id, binding.provider, binding.model
-                        ));
-                        // The session exists, so this is not an unsettled
-                        // spawn; it is an attempt that must not be prompted.
-                        // `SpawnAmbiguous` is the only fence core offers, and
-                        // the error carries the real cause.
-                        emit_attempt(
-                            &mut telemetry,
-                            &attempt,
-                            TelemetryEvent::SpawnAmbiguous {
-                                session: session.to_string(),
-                                elapsed_ns: elapsed(started),
-                            },
-                            Some((binding.provider.as_str(), binding.model.as_str())),
-                        );
-                        let ambiguity = record_spawn_ambiguity(runtime, revision, &attempt);
-                        return Err(DispatchError::Host {
-                            task: task_id.clone(),
-                            session: Some(session),
-                            error,
-                            ambiguity,
-                            reserved,
-                        });
-                    }
-                    None => RouteEvidence::Unreported,
-                },
-            }),
-            None => None,
-        };
-        let observed = route_dispatch
-            .as_ref()
-            .and_then(|dispatch| dispatch.evidence.model())
-            .map(|model| (model.provider_id.as_str(), model.id.as_str()));
-
-        emit_attempt(
-            &mut telemetry,
-            &attempt,
-            TelemetryEvent::SpawnConfirmed {
-                session: session.to_string(),
-                elapsed_ns: elapsed(started),
-            },
-            observed,
-        );
-
-        emit_attempt(
-            &mut telemetry,
-            &attempt,
-            TelemetryEvent::PromptRequested {
-                session: session.to_string(),
-            },
-            observed,
-        );
-        let started = Instant::now();
-        if let Err(error) = host.prompt(&session, &prompt) {
             emit_attempt(
                 &mut telemetry,
                 &attempt,
-                TelemetryEvent::PromptAmbiguous {
+                TelemetryEvent::PromptAccepted {
                     session: session.to_string(),
                     elapsed_ns: elapsed(started),
                 },
                 observed,
             );
-            let ambiguity = record_spawn_ambiguity(runtime, revision, &attempt);
-            return Err(DispatchError::Host {
+
+            reserved.push(ReservedTask {
                 task: task_id.clone(),
-                session: Some(session),
-                error,
-                ambiguity,
-                reserved,
+                session,
+                prompt_bytes: prompt.text.len(),
+                prompt_metadata: entry.metadata,
+                route: route_dispatch,
             });
         }
-        emit_attempt(
-            &mut telemetry,
-            &attempt,
-            TelemetryEvent::PromptAccepted {
-                session: session.to_string(),
-                elapsed_ns: elapsed(started),
-            },
-            observed,
-        );
 
-        reserved.push(ReservedTask {
-            task: task_id.clone(),
-            session,
-            prompt_bytes: prompt.text.len(),
-            prompt_metadata,
-            route: route_dispatch,
-        });
+        Ok(WaveReport {
+            reserved,
+            held: self.held,
+            revision,
+        })
     }
-
-    Ok(WaveReport {
-        reserved,
-        held: wave.held().to_vec(),
-        revision,
-    })
 }
 
 /// A conductor observation that is not attempt-scoped.
@@ -1265,6 +1368,7 @@ struct AttemptFacts {
 struct Candidate {
     attempt: AttemptId,
     ambiguous: bool,
+    bound: bool,
 }
 
 /// The attempts this pass may act on, in `AttemptId` order.
@@ -1305,12 +1409,13 @@ fn candidates(run: &Run) -> Vec<Candidate> {
 
     let mut found: BTreeMap<AttemptId, Candidate> = BTreeMap::new();
     for attempt in run.unreconciled() {
-        let ambiguous = facts.get(attempt).is_some_and(|fact| fact.ambiguous);
+        let fact = facts.get(attempt).copied().unwrap_or_default();
         found.insert(
             attempt.clone(),
             Candidate {
                 attempt: attempt.clone(),
-                ambiguous,
+                ambiguous: fact.ambiguous,
+                bound: fact.bound,
             },
         );
     }
@@ -1319,6 +1424,7 @@ fn candidates(run: &Run) -> Vec<Candidate> {
             found.entry(attempt.clone()).or_insert(Candidate {
                 attempt,
                 ambiguous: true,
+                bound: false,
             });
         }
     }
@@ -1342,7 +1448,7 @@ fn exit_for(outcome: &ExecutionOutcome) -> WorkerExit {
 /// See the module documentation. The pass is deterministic: candidates are read
 /// in `AttemptId` order, each one costs exactly one [`Host::state`] call, and the
 /// writes are constants of the observed state. It never retries, verifies,
-/// integrates, settles a failure or records a bare terminal: host completion is
+/// integrates or settles a failure: host completion is
 /// an observation, not evidence of a result.
 ///
 /// # Errors
@@ -1393,7 +1499,7 @@ fn reconcile_inner<H: Host + ?Sized>(
     telemetry: Option<&mut TelemetryWriter>,
 ) -> Result<ReconcileReport, DispatchError> {
     let mut telemetry = telemetry;
-    let (candidates, mut revision, backend) = {
+    let (candidates, mut revision, backend, worktree) = {
         let snapshot = runtime
             .snapshot()
             .map_err(|error| DispatchError::Snapshot { error })?;
@@ -1402,6 +1508,7 @@ fn reconcile_inner<H: Host + ?Sized>(
             candidates(run),
             snapshot.revision(),
             run.context().backend.clone(),
+            run.context().worktree.clone(),
         )
     };
 
@@ -1416,6 +1523,17 @@ fn reconcile_inner<H: Host + ?Sized>(
         let session = SessionId::for_attempt(&attempt);
 
         let state = match host.state(&session) {
+            Ok(state)
+                if state.id != session.as_str()
+                    || state.directory.as_deref().map(std::path::Path::new)
+                        != Some(std::path::Path::new(&worktree)) =>
+            {
+                report.needs_operator.push(OperatorNeed {
+                    attempt,
+                    reason: OperatorReason::SessionMismatch,
+                });
+                continue;
+            }
             Ok(state) => state,
             // Nothing is known, so nothing is written: the fence and the
             // ambiguity marker stay exactly as they are.
@@ -1428,13 +1546,14 @@ fn reconcile_inner<H: Host + ?Sized>(
             }
         };
 
+        let undecidable = state.is_idle() || state.time.busy.is_none();
         emit_attempt(
             &mut telemetry,
             &attempt,
             TelemetryEvent::SessionObserved {
                 state: if state.terminal_outcome().is_some() {
                     crate::telemetry::ObservedState::Terminal
-                } else if state.is_idle() {
+                } else if undecidable {
                     crate::telemetry::ObservedState::Undecidable
                 } else {
                     crate::telemetry::ObservedState::Live
@@ -1454,17 +1573,27 @@ fn reconcile_inner<H: Host + ?Sized>(
             // The host is definitively done. Settle the observation; the task is
             // still not verified, integrated or retried.
             Some(outcome) => Some((
-                TrustedAction::ReconcileStopped {
-                    attempt: attempt.clone(),
-                    worker,
-                    outcome: exit_for(outcome),
+                if candidate.bound {
+                    TrustedAction::Terminal {
+                        attempt: attempt.clone(),
+                        observation: TerminalObservation::Worker {
+                            worker,
+                            outcome: exit_for(outcome),
+                        },
+                    }
+                } else {
+                    TrustedAction::ReconcileStopped {
+                        attempt: attempt.clone(),
+                        worker,
+                        outcome: exit_for(outcome),
+                    }
                 },
                 ReconcileOutcome::Stopped,
                 None,
             )),
             // Known but not decidable: "never started" and "finished without a
             // settlement" look the same here.
-            None if state.is_idle() => None,
+            None if undecidable => None,
             // The work exists and is still running. Bind it and clear the fence;
             // this resumes observation and starts nothing.
             None => Some((
@@ -1473,7 +1602,8 @@ fn reconcile_inner<H: Host + ?Sized>(
                     worker,
                 },
                 ReconcileOutcome::Resumed,
-                (!candidate.ambiguous).then_some(OperatorReason::AmbiguityUnrecorded),
+                (!candidate.ambiguous && !candidate.bound)
+                    .then_some(OperatorReason::AmbiguityUnrecorded),
             )),
         };
 

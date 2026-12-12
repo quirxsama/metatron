@@ -1,12 +1,15 @@
 //! Community command implementation shared by the `metatron` binary and
 //! downstream editions.
 //!
-//! [`run`] is the entire public surface: it takes the arguments a foreign
+//! [`run`] takes the arguments a foreign
 //! binary received after its own `argv[0]`, executes the Community command,
 //! and returns the process exit status. Responses go to standard output and
 //! refusals to standard error, exactly as the shipped binary writes them.
 
 #![forbid(unsafe_code)]
+
+mod normal;
+pub use normal::{BoundaryRefusal, NormalHost};
 
 use std::{
     ffi::OsString,
@@ -41,7 +44,7 @@ struct Error(&'static str, &'static str);
 
 const USAGE: Error = Error(
     "usage",
-    "Use validate PLAN [--emit-v2|--governance], init PLAN, status, \
+    "Use validate PLAN [--emit-v2|--governance], init PLAN, status, normal preview|step, \
      routing compile --preset PRESET --plan PLAN [--snapshot FILE] [--overrides FILE] \
      [--out FILE] [--check], routing preview --policy POLICY --plan PLAN, \
      routing activate --policy POLICY --run-dir DIR --source SOURCE --baseline FULL_OID \
@@ -49,7 +52,7 @@ const USAGE: Error = Error(
      [--intent primary|fallback|escalation] [--index N] with the same run flags, or \
      routing status --run-dir DIR --source SOURCE --baseline FULL_OID --repo ASSIGNED \
      --run-id ID. \
-     Init and status require --source SOURCE --baseline FULL_OID \
+     Init, status and normal require --source SOURCE --baseline FULL_OID \
      --repo ASSIGNED --state PRIVATE_DIR --run-id ID.",
 );
 const INVALID_PLAN: Error = Error("invalid_plan", "Expected a bounded regular JSON plan file.");
@@ -80,7 +83,17 @@ const OUTPUT: Error = Error("output_failed", "Could not write the response.");
 /// class code (`2`, `3`, `4` or `5`) for `routing compile`. JSON responses are
 /// written to standard output and JSON refusals to standard error.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
-    match execute(args.into_iter()).and_then(write_response) {
+    invoke(args.into_iter(), None)
+}
+
+/// Execute with a trusted driver supplied by the embedding binary, never by
+/// plan data or a command-line switch. Only `normal step` can call this host.
+pub fn run_with_host(args: impl IntoIterator<Item = OsString>, host: &dyn NormalHost) -> ExitCode {
+    invoke(args.into_iter(), Some(host))
+}
+
+fn invoke(args: impl Iterator<Item = OsString>, host: Option<&dyn NormalHost>) -> ExitCode {
+    match execute(args, host).and_then(write_response) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure::Community(Error(code, message))) => {
             let _ = write_json(
@@ -172,7 +185,10 @@ fn write_json(mut out: impl Write, value: &Value) -> io::Result<()> {
     out.flush()
 }
 
-fn execute(mut args: impl Iterator<Item = OsString>) -> Result<Response, Failure> {
+fn execute(
+    mut args: impl Iterator<Item = OsString>,
+    host: Option<&dyn NormalHost>,
+) -> Result<Response, Failure> {
     match args.next().as_deref().and_then(|arg| arg.to_str()) {
         Some("validate") => {
             let path = PathBuf::from(operand(args.next())?);
@@ -203,6 +219,7 @@ fn execute(mut args: impl Iterator<Item = OsString>) -> Result<Response, Failure
             Ok(Response::Json(binding.run(Some(plan))?))
         }
         Some("status") => Ok(Response::Json(Binding::parse(args)?.run(None)?)),
+        Some("normal") => normal::command(args, host),
         Some("routing") => routing(args),
         _ => Err(USAGE.into()),
     }
@@ -544,22 +561,7 @@ fn routing_reserve(mut args: impl Iterator<Item = OsString>) -> Result<Response,
         }
         // The staging copy identifies the requested policy; only the run's
         // own digest-verified archive supplies the reservation decision.
-        let dir = Path::new(&state).join("routing");
-        let archived = load_active_policy(&dir, active)
-            .ok()
-            .flatten()
-            .ok_or_else(|| {
-                status_refusal(
-                    compile::CODE_EVIDENCE_MISSING,
-                    "the run's archived policy is missing or cannot be verified",
-                )
-            })?;
-        let report = archived
-            .preview(run.validated_plan(), now_unix_s()?)
-            .map_err(preview_failure)?;
-        if report.expired() {
-            return Err(expired_policy());
-        }
+        let report = verified_preview(&state, active, run.validated_plan())?;
         let wanted = preview_intent(intent);
         let decision = report
             .decisions()
@@ -607,6 +609,30 @@ fn routing_reserve(mut args: impl Iterator<Item = OsString>) -> Result<Response,
         "chain_index": chain_index,
         "ref": {"provider": provider, "model": model},
     })))
+}
+
+fn verified_preview(
+    state: &str,
+    active: &str,
+    plan: &ValidatedPlan,
+) -> Result<preview::PreviewReport, Failure> {
+    let dir = Path::new(state).join("routing");
+    let archived = load_active_policy(&dir, active)
+        .ok()
+        .flatten()
+        .ok_or_else(|| {
+            status_refusal(
+                compile::CODE_EVIDENCE_MISSING,
+                "the run's archived policy is missing or cannot be verified",
+            )
+        })?;
+    let report = archived
+        .preview(plan, now_unix_s()?)
+        .map_err(preview_failure)?;
+    if report.expired() {
+        return Err(expired_policy());
+    }
+    Ok(report)
 }
 
 fn preview_intent(intent: RouteIntent) -> preview::PreviewIntent {
@@ -987,7 +1013,15 @@ impl Binding {
             metatron_git::Error::Dirty(_) => Error("worktree_dirty", "Assigned worktree is dirty."),
             _ => GIT_BINDING,
         })?;
-        let (store, state) = private_store(&self.state, &tree)?;
+        self.bind_state(&tree, &repo)
+    }
+
+    fn bind_state(
+        &self,
+        tree: &Worktree,
+        repo: &Path,
+    ) -> Result<(CheckpointStore, String, RunContext, ObjectFormat), Error> {
+        let (store, state) = private_store(&self.state, tree)?;
         let context = RunContext {
             run_id: self.run_id.clone(),
             backend: format!("git-observer-v1:{}", tree.binding_id()),

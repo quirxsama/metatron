@@ -70,12 +70,12 @@
 //!    "plan risk is Low" reading of "not declared as risk".
 //! 5. `Preset::parse` refuses `selection_mode: "adaptive"` in Community before a
 //!    `Preset` value exists, so the adaptive branch of the selection rule is
-//!    unreachable through [`resolve`] in this edition. The rule lives on
+//!    unreachable through [`resolve_spec`] in this edition. The rule lives on
 //!    [`ProfileSpec::permits_selection`] so it stays reachable for a Pro preset
 //!    source and is directly testable.
 //! 6. `ValidatedPlan` refuses a task with an empty `checks` list, so the review
-//!    gate refusal is likewise unreachable through [`resolve`]. The rule lives
-//!    on [`ProfileSpec::check_review_gate`], which [`resolve`] still calls for
+//!    gate refusal is likewise unreachable through [`resolve_spec`]. The rule lives
+//!    on [`ProfileSpec::check_review_gate`], which [`resolve_spec`] still calls for
 //!    every task as a defensive invariant rather than dropping the rule.
 //! 7. All three profiles share one review predicate — Rendered and Technical
 //!    review classes always, every class at High or Critical risk. That is what

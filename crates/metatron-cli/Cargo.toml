@@ -18,6 +18,7 @@ path = "src/main.rs"
 [dependencies]
 metatron-core = { path = "../metatron-core" }
 metatron-git = { path = "../metatron-git" }
+metatron-host-opencode = { path = "../metatron-host-opencode" }
 rustix = { version = "1", features = ["fs", "process", "stdio"] }
 serde_json.workspace = true
 

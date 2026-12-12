@@ -1,0 +1,206 @@
+//! One operator decision for one ledger-bound, detached checkout.
+
+use super::{
+    Binding, CHECKPOINT, Error, Failure, GIT_BINDING, Response, USAGE, require_native_checkpoint,
+    verified_preview,
+};
+use metatron_core::{
+    lifecycle::{RouteBinding, RouteIntent, RunContext, WorkerExit},
+    plan::{Role, Task},
+    prompt::PromptMetadata,
+    routing::preview::PreviewIntent,
+    runtime::Runtime,
+};
+use metatron_git::Worktree;
+use metatron_host_opencode::{
+    DispatchError, Host, RouteTable, SessionSpec, conductor::prepare_checkout, reconcile,
+};
+use serde_json::json;
+use std::{ffi::OsString, path::PathBuf};
+
+const HOST_REQUIRED: Error = Error(
+    "normal.host_required",
+    "This step needs a trusted host driver. No session was started.",
+);
+const NOT_READY: Error = Error(
+    "normal.checkout_not_ready",
+    "Check the baseline, checkout, effective host root and task scopes.",
+);
+
+/// The observed boundary is insufficient or could not be established.
+#[derive(Debug)]
+pub struct BoundaryRefusal;
+
+/// Trusted driver contract. The driver must independently establish the
+/// effective root, tools, permissions and transport limits for this exact
+/// session before returning its root. Neither a request nor its echo suffices.
+/// Keep those constraints in force through create and prompt; refuse unknowns.
+pub trait NormalHost: Host {
+    fn check_boundary(
+        &self,
+        context: &RunContext,
+        task: &Task,
+        spec: &SessionSpec,
+        prompt: &PromptMetadata,
+    ) -> Result<PathBuf, BoundaryRefusal>;
+}
+
+fn dispatch_error(error: DispatchError) -> Error {
+    Error(
+        error.code(),
+        "Step refused. Preview the checkpoint before retrying.",
+    )
+}
+
+fn planning(task: &Task) -> bool {
+    matches!(task.role, Role::Visionary | Role::Architect)
+}
+
+pub(super) fn command(
+    mut args: impl Iterator<Item = OsString>,
+    host: Option<&dyn NormalHost>,
+) -> Result<Response, Failure> {
+    let step = match args.next().as_deref().and_then(|arg| arg.to_str()) {
+        Some("preview") => false,
+        Some("step") => true,
+        _ => return Err(USAGE.into()),
+    };
+    let binding = Binding::parse(args)?;
+    let source = binding.source.canonicalize().map_err(|_| GIT_BINDING)?;
+    let repo = binding.repo.canonicalize().map_err(|_| GIT_BINDING)?;
+    let (tree, head) =
+        Worktree::reopen(&source, &repo, &binding.baseline).map_err(|_| GIT_BINDING)?;
+    let (store, state, context, format) = binding.bind_state(&tree, &repo)?;
+    require_native_checkpoint(&state)?;
+    let mut runtime = Runtime::open(store, context, format);
+    let snapshot = runtime.snapshot().map_err(|_| CHECKPOINT)?;
+    let run = snapshot.run();
+    let plan = run.validated_plan();
+    let mut out = json!({
+        "revision": snapshot.revision(),
+        "run_id": run.context().run_id,
+        "policy_digest": run.routing_policy_digest(),
+    });
+
+    // Never gate observation of an existing worker on today's launch policy.
+    if !run.unreconciled().is_empty() {
+        out["next"] = json!("reconcile");
+        out["attempts"] = json!(run.unreconciled());
+        if step {
+            let report = reconcile(&mut runtime, host.ok_or(HOST_REQUIRED)?, None)
+                .map_err(dispatch_error)?;
+            out["revision"] = json!(report.revision);
+            out["reconciled"] = report
+                .reconciled
+                .iter()
+                .map(|item| json!({"attempt":item.attempt, "outcome":item.outcome.as_str()}))
+                .collect();
+            out["needs_operator"] = report
+                .needs_operator
+                .iter()
+                .map(|item| json!({"attempt":item.attempt, "reason":item.reason.as_str()}))
+                .collect();
+        }
+        return Ok(Response::Json(out));
+    }
+    if run.occupied_slots() != 0 {
+        out["next"] = json!("operator");
+        if run.occupied_slots() == 1 {
+            for task in &plan.plan().tasks {
+                if let Some((attempt, exit)) = run.pending_exit(&task.id) {
+                    out["attempt"] = json!(attempt);
+                    out["exit"] = json!(exit);
+                    out["verified"] = json!(false);
+                    if exit != WorkerExit::Completed {
+                        break;
+                    }
+                    let changes = tree
+                        .inspect_candidate(
+                            &repo, head.as_str(), &task.reads, &task.writes, planning(task),
+                        )
+                        .map_err(|_| Error(
+                            "normal.candidate_rejected",
+                            "The detached candidate is dirty, out of scope or cannot be inspected.",
+                        ))?;
+                    out["next"] = json!("review");
+                    out["candidate"] = json!(head.as_str());
+                    out["changed_paths"] =
+                        json!(changes.iter().map(|c| c.path()).collect::<Vec<_>>());
+                    break;
+                }
+            }
+        }
+        return Ok(Response::Json(out));
+    }
+
+    let governance = plan.governance();
+    out["governance"] = json!(governance);
+    if governance.rejected() {
+        if step {
+            return Err(Error(
+                "normal.governance_rejected",
+                "Resolve reject findings before dispatch.",
+            )
+            .into());
+        }
+        out["next"] = json!("blocked");
+        return Ok(Response::Json(out));
+    }
+    let routes = run
+        .routing_policy_digest()
+        .map(|digest| {
+            let report = verified_preview(&state, digest, plan)?;
+            let mut routes = RouteTable::new();
+            for decision in report.decisions() {
+                if decision.intent() == PreviewIntent::Primary && decision.chain_index() == 0 {
+                    routes.insert(
+                        decision.task(),
+                        RouteBinding {
+                            intent: RouteIntent::Primary,
+                            chain_index: 0,
+                            provider: decision.provider().to_owned(),
+                            model: decision.model().to_owned(),
+                        },
+                    );
+                }
+            }
+            Ok::<_, Failure>(routes)
+        })
+        .transpose()?;
+    let wave = prepare_checkout(&snapshot, routes.as_ref()).map_err(dispatch_error)?;
+    let Some((task, spec, prompt)) = wave.tasks().next() else {
+        out["next"] = json!("idle");
+        out["state"] = json!(run.run_state());
+        return Ok(Response::Json(out));
+    };
+    tree.check_ready(&repo, &task.reads, &task.writes, planning(task))
+        .map_err(|_| NOT_READY)?;
+    out["next"] = json!("dispatch");
+    out["task"] = json!(task.id);
+    out["session"] = json!(spec.id.as_str());
+    out["provider"] = json!(spec.model.provider_id);
+    out["model"] = json!(spec.model.id);
+    out["prompt"] = json!({"version":prompt.version,"bytes":prompt.bytes,"sha256":prompt.sha256});
+    out["boundary"] = json!("unverified");
+    if step {
+        let host = host.ok_or(HOST_REQUIRED)?;
+        let root = host
+            .check_boundary(run.context(), task, spec, prompt)
+            .map_err(|_| {
+                Error(
+                    "normal.boundary_refused",
+                    "Effective host constraints are unproven.",
+                )
+            })?;
+        tree.check_ready(&root, &task.reads, &task.writes, planning(task))
+            .map_err(|_| NOT_READY)?;
+        if let Some(digest) = run.routing_policy_digest() {
+            verified_preview(&state, digest, plan)?;
+        }
+        let report = wave.dispatch(&mut runtime, host).map_err(dispatch_error)?;
+        out["boundary"] = json!("driver_checked");
+        out["revision"] = json!(report.revision);
+        out["submitted"] = json!(report.reserved.len());
+    }
+    Ok(Response::Json(out))
+}

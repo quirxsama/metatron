@@ -149,16 +149,35 @@ impl Worktree {
     /// Requires canonical roots and an owner-provisioned, clean, detached
     /// linked worktree at the full expected baseline commit.
     pub fn bind(source: &Path, assigned: &Path, baseline: &str) -> Result<Self, Error> {
+        let tree = Self::identity(source, assigned, baseline)?;
+        tree.observe(&tree.assigned.root.path, &tree.baseline, || Ok(()))?;
+        Ok(tree)
+    }
+
+    /// Recheck the linked checkout for recovery, even if a worker has edited
+    /// files or moved its detached HEAD. The caller must match the binding ID
+    /// against the checkpoint. This establishes neither readiness nor a clean diff.
+    pub fn reopen(
+        source: &Path,
+        assigned: &Path,
+        baseline: &str,
+    ) -> Result<(Self, ArtifactFingerprint), Error> {
+        let tree = Self::identity(source, assigned, baseline)?;
+        let actual = git(assigned, &["rev-parse", "--verify", "HEAD"])?;
+        let head = oid(line(&actual)?, tree.object_format())?;
+        tree.revalidate(assigned, &head)?;
+        Ok((tree, head))
+    }
+
+    fn identity(source: &Path, assigned: &Path, baseline: &str) -> Result<Self, Error> {
         let source = Identity::read(source)?;
         let assigned = Identity::read(assigned)?;
         let baseline = oid(baseline, assigned.format)?;
-        let tree = Self {
+        Ok(Self {
             source,
             assigned,
             baseline,
-        };
-        tree.observe(&tree.assigned.root.path, &tree.baseline, || Ok(()))?;
-        Ok(tree)
+        })
     }
 
     pub fn object_format(&self) -> ObjectFormat {

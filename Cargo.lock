@@ -158,6 +158,7 @@ version = "4.1.0"
 dependencies = [
  "metatron-core",
  "metatron-git",
+ "metatron-host-opencode",
  "rustix",
  "serde_json",
  "tempfile",

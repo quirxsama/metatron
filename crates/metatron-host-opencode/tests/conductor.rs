@@ -287,11 +287,14 @@ struct FakeInner {
     omit_model: bool,
     /// Answer create with this model instead of the requested one.
     create_model: Option<ModelRef>,
+    foreign_state: bool,
+    foreign_admission: bool,
 }
 
 /// What the fake host's own view of one session says.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum View {
+    NoClock,
     /// A session that is working: `busy` is newer than `idle` and no outcome is
     /// recorded, so [`SessionState::terminal_outcome`] is `None`.
     #[default]
@@ -314,6 +317,7 @@ fn view_state(session: &SessionId, view: &View) -> SessionState {
                 idle: Some(1),
             },
         ),
+        View::NoClock => (None, SessionClock::default()),
         View::Idle => (
             None,
             SessionClock {
@@ -453,7 +457,11 @@ impl Host for FakeHost {
         inner.prompts.push((session.clone(), prompt.text.clone()));
         Ok(Admission {
             id: format!("in_{index}"),
-            session_id: Some(session.to_string()),
+            session_id: Some(if inner.foreign_admission {
+                "another-session".into()
+            } else {
+                session.to_string()
+            }),
             seq: Some(index as u64),
         })
     }
@@ -470,7 +478,11 @@ impl Host for FakeHost {
             .get(session.as_str())
             .cloned()
             .unwrap_or_default();
-        Ok(view_state(session, &view))
+        let mut state = view_state(session, &view);
+        if inner.foreign_state {
+            state.directory = Some("/another/worktree".into());
+        }
+        Ok(state)
     }
 }
 
@@ -627,6 +639,39 @@ fn a_host_failure_after_a_reservation_keeps_it() {
         )),
         "the ambiguous spawn is in the journal, not only in the report"
     );
+}
+
+#[test]
+fn contradictory_prompt_acknowledgement_stops_the_wave_and_keeps_the_slot() {
+    let source = plan_source(&[]);
+    let (_dir, mut runtime, plan) = run_fixture(&source);
+    let mut host = FakeHost::default();
+    host.inner.get_mut().foreign_admission = true;
+    let result = dispatch_wave(&mut runtime, &plan, &profile(&source, None), &host, 0, None);
+    assert!(matches!(
+        result,
+        Err(DispatchError::Host {
+            ambiguity: SpawnRecord::Recorded,
+            ..
+        })
+    ));
+    assert_eq!(host.prompts().len(), 1);
+    assert_eq!(summarize(&runtime).occupied, 1);
+}
+
+#[test]
+fn a_prepared_checkout_cannot_dispatch_after_a_competing_reservation() {
+    use metatron_host_opencode::conductor::prepare_checkout;
+    let (_dir, mut runtime, _) = run_fixture(&plan_source(&[]));
+    let host = FakeHost::default();
+    let snapshot = runtime.snapshot().unwrap();
+    let wave = prepare_checkout(&snapshot, None).unwrap();
+    assert_eq!(wave.tasks().count(), 1);
+    runtime.reserve(snapshot.revision(), "b").unwrap();
+    let before = summarize(&runtime);
+    assert!(wave.dispatch(&mut runtime, &host).is_err());
+    assert_eq!(summarize(&runtime), before);
+    assert!(host.created().is_empty());
 }
 
 #[test]
@@ -1065,6 +1110,74 @@ fn a_crash_after_create_before_prompt_resumes_the_live_session() {
     assert!(!run.ready().contains(&"a"));
     assert_eq!(host.created().len(), 1, "reconcile creates no session");
     assert!(host.prompts().is_empty(), "reconcile starts no turn");
+}
+
+#[test]
+fn a_terminal_answer_for_another_checkout_leaves_the_fence_intact() {
+    let (dir, mut runtime, _) = run_fixture(&plan_source(&[]));
+    let reserved = runtime.reserve(0, "a").unwrap();
+    let mut host = FakeHost::default();
+    host.inner.get_mut().foreign_state = true;
+    host.view(
+        &SessionId::for_attempt(&reserved.value.attempt),
+        View::Terminal(ExecutionOutcome::Succeeded),
+    );
+    let mut runtime = reopen(&dir, runtime);
+    let report = reconcile(&mut runtime, &host, None).unwrap();
+    assert_eq!(report.revision, reserved.revision);
+    assert!(report.reconciled.is_empty());
+    assert_eq!(report.needs_operator[0].reason.as_str(), "session_mismatch");
+    assert_eq!(runtime.snapshot().unwrap().run().unreconciled().len(), 1);
+}
+
+#[test]
+fn no_activity_clock_is_not_evidence_of_a_live_worker() {
+    let (dir, mut runtime, _) = run_fixture(&plan_source(&[]));
+    let reservation = runtime.reserve(0, "a").unwrap();
+    let session = SessionId::for_attempt(&reservation.value.attempt);
+    let mut host = FakeHost::default();
+    host.view(&session, View::NoClock);
+    let mut runtime = reopen(&dir, runtime);
+    let before = summarize(&runtime);
+    let report = reconcile(&mut runtime, &host, None).unwrap();
+    assert!(report.reconciled.is_empty());
+    assert_eq!(
+        report.needs_operator[0].reason,
+        OperatorReason::AmbiguousOutcome
+    );
+    assert_eq!(summarize(&runtime), before);
+}
+
+#[test]
+fn a_resumed_worker_can_stop_after_a_second_restart_without_another_prompt() {
+    let source = plan_source(&[]);
+    let (dir, mut runtime, plan) = run_fixture(&source);
+    let mut host = FakeHost::default();
+    let wave = dispatch_wave(
+        &mut runtime,
+        &plan,
+        &profile(&source, Some(1)),
+        &host,
+        0,
+        None,
+    )
+    .unwrap();
+    let session = &wave.reserved[0].session;
+    host.view(session, View::Live);
+    let mut runtime = reopen(&dir, runtime);
+    let first = reconcile(&mut runtime, &host, None).unwrap();
+    assert_eq!(first.reconciled[0].outcome, ReconcileOutcome::Resumed);
+
+    host.view(session, View::Terminal(ExecutionOutcome::Interrupted));
+    let mut runtime = reopen(&dir, runtime);
+    let second = reconcile(&mut runtime, &host, None).unwrap();
+    assert_eq!(second.reconciled[0].outcome, ReconcileOutcome::Stopped);
+    let mut runtime = reopen(&dir, runtime);
+    let again = reconcile(&mut runtime, &host, None).unwrap();
+    assert_eq!(again.revision, second.revision);
+    assert!(again.reconciled.is_empty());
+    assert_eq!(summarize(&runtime).dispatches, 1);
+    assert_eq!(host.prompts().len(), 1);
 }
 
 #[test]

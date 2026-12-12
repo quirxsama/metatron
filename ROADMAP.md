@@ -43,16 +43,18 @@ The main table has 20 delivered milestones, four in progress (P1P, P2A, P4,
 P5) and six pending. These are unweighted rows, including design work.
 The prompt branch and [release gates](ACCEPTANCE_CRITERIA.md) are separate.
 
-1. Connect one operator entry point to a journal-bound wave and reconciliation.
-   The CLI currently reserves without launching; the live adapter example runs
-   outside the ledger. Before a routed launch, derive every binding from the
-   active, verified, unexpired archive. Verify effective host permissions
-   separately from the requested rules. A session model echo cannot prove
-   which upstream model served a turn.
-2. Exercise a bounded change, an interruption and reopening against a fake
-   host, then run an approved integration smoke. Require a single attempt per
-   intended dispatch, evidence of the resulting diff, independent checks and
-   no repeated work after recovery. Keep unknown evidence explicit.
+1. **Exercised offline:** [normal preview and step](README.md#normal-mode-one-decision-per-checkout)
+   share one journal and one detached checkout. A trusted embedding can submit
+   one task or reconcile existing work. Dispatch enforces governor rejections
+   and obtains routed primaries from the verified, unexpired active archive.
+   A fake host lost a prompt acknowledgment; two reopens observed live and
+   terminal states with one reservation and one prompt. The real Git fixture
+   produced a scoped diff and rejected an out-of-scope follow-up.
+2. **Next:** bind authenticated worker reports, independent checks and review
+   to the inspected commit before integration. Prove effective host permissions
+   for the native driver separately from requested rules, then run an approved
+   ledger-bound integration smoke. The standalone CLI has no such driver.
+   A session model echo cannot establish which upstream model served a turn.
 3. Apply the [normal-mode comparison](BENCHMARK_PLAN.md#normal-mode-decision)
    before optimizing Hermes or building a dashboard around the event stream.
 

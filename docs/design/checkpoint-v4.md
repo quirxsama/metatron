@@ -127,13 +127,18 @@ establish that the goals, scopes and checks match.
 `RouteTable` is a caller projection of the compiled artifact, keyed by task.
 The caller must verify the active artifact, its freshness and membership of
 each route. The library does not run the CLI's archive checks.
+The CLI's `normal preview` and `normal step` build this table only from
+the active archive, using the journal plan and primary index zero. `step`
+rechecks the archive and expiry after the driver boundary check and before
+dispatch. Recovery reads the recorded attempt instead: a missing or expired
+policy prevents new work but cannot prevent observation of an existing worker.
 `Run::reserve_routed` requires an active policy and validates binding shape.
 The routed wave rejects an absent or malformed binding for any admitted task
 before reserving or starting the first task (`DispatchError::Route`).
 
-For each admitted task the routed wave reserves with `reserve_routed`, builds
-the create spec from the frozen `RouteBinding` (`provider`/`model`) rather than
-from the run backend, and never calls `Host::set_model`: the model travels on
+The routed wave prepares every create spec from the frozen `RouteBinding`
+(`provider`/`model`) rather than the run backend. It then reserves each task
+with `reserve_routed` before creation and never calls `Host::set_model`: the model travels on
 the create request, so there is no second write that could disagree with it.
 
 The plain wave keeps working on an unrouted run and now fails closed with

@@ -351,6 +351,25 @@ fn whole_checkout_cleanliness_includes_staged_unstaged_untracked_and_ignored() {
 }
 
 #[test]
+fn recovery_preserves_the_original_binding_without_declaring_the_tree_ready() {
+    let repo = Repo::new("sha256");
+    let original = repo.bind().unwrap();
+    let recover = || Worktree::reopen(&repo.source, &repo.assigned, &repo.baseline);
+    fs::write(repo.assigned.join("docs/original.md"), "changed\n").unwrap();
+    let (dirty, head) = recover().unwrap();
+    assert_eq!(head.as_str(), repo.baseline);
+    assert_eq!(dirty.binding_id(), original.binding_id());
+    assert!(dirty.check_ready(&repo.assigned, &[], &[], false).is_err());
+    git(&repo.assigned, &["commit", "-am", "candidate"]);
+    let (moved, head) = recover().unwrap();
+    assert_ne!(head.as_str(), repo.baseline);
+    assert_eq!(moved.binding_id(), original.binding_id());
+    assert!(repo.bind().is_err());
+    git(&repo.assigned, &["switch", "-c", "attached"]);
+    assert!(recover().is_err());
+}
+
+#[test]
 fn candidate_checks_both_rename_paths_and_requires_exact_clean_detached_head() {
     let repo = Repo::new("sha256");
     let tree = repo.bind().unwrap();

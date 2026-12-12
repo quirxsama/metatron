@@ -1192,6 +1192,29 @@ impl Run {
         self.open.len()
     }
 
+    /// Identity for preflighting a host envelope. Only a committed reservation
+    /// at the snapshot revision authorizes submission.
+    pub fn next_attempt(&self, task: &str) -> Result<AttemptId> {
+        let attempts = self.progress(task)?.attempts;
+        require(attempts < MAX_ATTEMPTS, "attempt limit reached")?;
+        Ok(AttemptId {
+            run_id: self.context.run_id.clone(),
+            task: task.into(),
+            number: attempts + 1,
+        })
+    }
+
+    /// An observed worker exit awaiting disposition, not a verified result.
+    pub fn pending_exit(&self, task: &str) -> Option<(&AttemptId, WorkerExit)> {
+        let open = self.open.get(task)?;
+        match open.terminal.as_ref()? {
+            TerminalObservation::Worker { outcome, .. } => {
+                Some((&open.reservation.attempt, *outcome))
+            }
+            TerminalObservation::NoWorker => None,
+        }
+    }
+
     pub fn unreconciled(&self) -> &BTreeSet<AttemptId> {
         &self.reconcile
     }
@@ -1288,7 +1311,7 @@ impl Run {
     /// ceiling never masks their diagnostics; the budget gate still refuses
     /// before any dispatch, slot or journal change.
     pub fn reserve(&mut self, task: &str) -> Result<Reservation> {
-        let attempts = self.progress(task)?.attempts;
+        let attempt = self.next_attempt(task)?;
         require_lifecycle(self.routing.is_none(), LifecycleError::ROUTING_REQUIRED)?;
         require(
             self.ready().contains(&task),
@@ -1296,11 +1319,7 @@ impl Run {
         )?;
         self.check_budget_exhaustion()?;
         let reservation = Reservation {
-            attempt: AttemptId {
-                run_id: self.context.run_id.clone(),
-                task: task.into(),
-                number: attempts + 1,
-            },
+            attempt,
             sequence: self.next_sequence(),
         };
         self.append(EventKind::Reserved(reservation.clone()))?;
@@ -1348,18 +1367,14 @@ impl Run {
             .policy_digest
             .clone();
         require_lifecycle(binding.is_valid(), LifecycleError::ROUTING_BINDING_INVALID)?;
-        let attempts = self.progress(task)?.attempts;
+        let attempt = self.next_attempt(task)?;
         require(
             self.ready().contains(&task),
             "task is not in the next ready batch",
         )?;
         self.check_budget_exhaustion()?;
         let reservation = Reservation {
-            attempt: AttemptId {
-                run_id: self.context.run_id.clone(),
-                task: task.into(),
-                number: attempts + 1,
-            },
+            attempt,
             sequence: self.next_sequence(),
         };
         self.append(EventKind::Reserved(reservation.clone()))?;

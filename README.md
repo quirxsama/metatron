@@ -90,8 +90,8 @@ metatron status --source "$SOURCE" --baseline "$BASELINE" \
 
 `--governance` reports findings separately from plan validity. A structurally
 valid plan can exit `0` with a `reject` finding, for example `duplicate_work`.
-Inspect `governance.findings` before assigning workers. The report does not
-change admission or merge tasks.
+`validate` remains advisory. Normal dispatch blocks on `reject` findings;
+warnings do not block and tasks are never merged automatically.
 
 Use `status` as the first inspection step. After any `init` error, including
 `output_failed`, run `status` before retrying `init`: a retry of a run whose
@@ -112,9 +112,42 @@ observer. See the [observer launch contract](crates/metatron-mcp/README.md).
 | `ready` | array of strings | Task IDs dispatchable now; empty when dispatch is closed. |
 | `observerCommand` | array of strings | The `metatron-mcp` argv that launches the read-only observer. |
 
-The observer exposes read-only run status. The CLI and observer do not launch
-workers, enforce write scopes as a sandbox, or make model calls. The operator
-controls any host setup, worker execution and model spend separately.
+The observer exposes read-only run status. Neither the standalone CLI nor
+the observer starts a model turn.
+
+### Normal mode: one decision per checkout
+
+After `init`, preview the next action from the journal. Keep the **original**
+baseline, including when the worker has moved the detached HEAD.
+
+```sh
+metatron normal preview --source "$SOURCE" --baseline "$BASELINE" \
+  --repo "$WORKTREE" --state "$PRIVATE_DIR" --run-id "$ID"
+```
+
+`preview` neither contacts the host nor changes the journal. `normal step`
+takes the same flags and performs at most the indicated action. For host
+actions the standalone binary refuses with `normal.host_required`. A trusted
+embedding must use `metatron_cli::run_with_host` and implement `NormalHost`.
+There is no CLI flag to assert permissions. A driver must establish effective
+tools, permissions, root and transport limits for the prepared session and
+keep them in force. The OpenCode adapter alone does not prove this.
+
+| `next` | Meaning |
+|---|---|
+| `dispatch` | One ready task on a clean checkout at baseline. Preview shows the requested model and prompt fingerprint. Step checks the driver boundary and journal revision, then reserves before creating or prompting. |
+| `reconcile` | Query existing attempts only, even on a dirty checkout or after policy expiry. Inspect `needs_operator` in the step response. A lost acknowledgment is never an instruction to resend. |
+| `review` | A completed worker left a clean, in-scope candidate. Inspect the reported commit and changed paths. `verified: false` means independent checks and integration are still required. |
+| `operator` | An open attempt needs a decision, including failed or stopped work. Files and reservations stay in place. |
+| `blocked` | Resolve governance rejections before launch. Step refuses with `normal.governance_rejected`. |
+| `idle` | No task is ready. This does not establish completion. |
+
+Use one controller per assigned checkout. The checkout allows one open
+attempt even if the plan permits parallel work. Git observations do not
+provide confinement. For routed runs the normal path selects only the
+primary from the [active archive](docs/design/checkpoint-v4.md#routed-dispatch).
+Do not run `routing reserve` as a preparatory step: it already consumes an
+attempt. After a failure, preview again before deciding what to do.
 
 ### Routing preset compilation
 

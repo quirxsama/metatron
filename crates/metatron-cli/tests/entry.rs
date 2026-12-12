@@ -77,6 +77,13 @@ struct Repo {
 }
 
 impl Repo {
+    fn normal(&self, action: &str) -> Command {
+        let mut cmd = cli();
+        cmd.args(["normal", action])
+            .args(self.run("status").get_args().skip(1));
+        cmd
+    }
+
     fn new(format: &str) -> Self {
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path().canonicalize().unwrap();
@@ -993,6 +1000,359 @@ impl Routing {
             .arg("--run-id")
             .arg("entry-run");
         cmd
+    }
+}
+
+#[test]
+fn normal_preview_uses_only_the_active_archive_and_step_needs_a_trusted_host() {
+    let repo = Repo::new("sha1");
+    fs::write(&repo.plan, ROUTING_PLAN).unwrap();
+    let routing = Routing::new();
+    let (policy, compiled) = routing.compiled("ready.json", None);
+    success(output(&mut repo.run("init")));
+    success(output(
+        routing
+            .run_command("activate", &repo)
+            .arg("--policy")
+            .arg(&policy),
+    ));
+    fs::remove_file(policy).unwrap();
+    let before = tree(&repo.state);
+    let preview = success(output(&mut repo.normal("preview")));
+    assert_eq!(preview["next"], "dispatch");
+    assert_eq!(preview["task"], "build");
+    assert_eq!(preview["policy_digest"], compiled["policy_digest"]);
+    assert_eq!(preview["provider"], "opencode");
+    assert_eq!(preview["model"], "host-m-a");
+    assert_eq!(preview["prompt"]["sha256"].as_str().unwrap().len(), 64);
+    assert!(!preview.to_string().contains("Implement"));
+    refusal(output(&mut repo.normal("step")), 1, "normal.host_required");
+    assert_eq!(tree(&repo.state), before);
+    fs::remove_dir_all(repo.state.join("routing")).unwrap();
+    refusal(
+        output(&mut repo.normal("preview")),
+        3,
+        "routing.policy.evidence_missing",
+    );
+}
+
+#[test]
+fn normal_step_blocks_rejected_plans_before_accessing_the_host() {
+    let repo = Repo::new("sha1");
+    let mut plan: Value = serde_json::from_str(ROUTING_PLAN).unwrap();
+    let mut duplicate = plan["tasks"][0].clone();
+    duplicate["id"] = json!("copy");
+    plan["tasks"].as_array_mut().unwrap().push(duplicate);
+    fs::write(&repo.plan, plan.to_string()).unwrap();
+    success(output(&mut repo.run("init")));
+    let before = tree(&repo.state);
+    let preview = success(output(&mut repo.normal("preview")));
+    assert_eq!(preview["next"], "blocked");
+    assert_eq!(
+        preview["governance"]["findings"][0]["code"],
+        "duplicate_work"
+    );
+    refusal(
+        output(&mut repo.normal("step")),
+        1,
+        "normal.governance_rejected",
+    );
+    assert_eq!(tree(&repo.state), before);
+}
+
+mod normal {
+    use super::*;
+    use metatron_cli::{BoundaryRefusal, NormalHost, run_with_host};
+    use metatron_core::{lifecycle::RunContext, plan::Task, prompt::PromptMetadata};
+    use metatron_host_opencode::{
+        Admission, ExecutionOutcome, Host, HostError, ModelRef, Prompt, ReportedCost, SessionClock,
+        SessionId, SessionSpec, SessionState,
+    };
+    use std::{
+        cell::{Cell, RefCell},
+        process::ExitCode,
+    };
+
+    struct Driver<'a> {
+        repo: &'a Repo,
+        root: Option<PathBuf>,
+        checked: RefCell<Option<(SessionSpec, PromptMetadata)>>,
+        creates: Cell<usize>,
+        prompts: Cell<usize>,
+        polls: Cell<usize>,
+        finished: Cell<bool>,
+        failed: bool,
+        lose_ack: bool,
+        remove_policy: bool,
+    }
+
+    impl<'a> Driver<'a> {
+        fn new(repo: &'a Repo) -> Self {
+            Self {
+                repo,
+                root: Some(repo.assigned.clone()),
+                checked: RefCell::default(),
+                creates: Cell::default(),
+                prompts: Cell::default(),
+                polls: Cell::default(),
+                finished: Cell::default(),
+                failed: false,
+                lose_ack: false,
+                remove_policy: false,
+            }
+        }
+
+        fn step(&self) -> ExitCode {
+            run_with_host(
+                self.repo.normal("step").get_args().map(OsStr::to_owned),
+                self,
+            )
+        }
+
+        fn view(&self, spec: &SessionSpec) -> SessionState {
+            SessionState {
+                id: spec.id.to_string(),
+                directory: Some(spec.directory.clone()),
+                model: Some(spec.model.clone()),
+                cost: ReportedCost::Unavailable,
+                tokens: None,
+                project_id: None,
+                outcome: self.finished.get().then_some(if self.failed {
+                    ExecutionOutcome::Failed
+                } else {
+                    ExecutionOutcome::Succeeded
+                }),
+                time: SessionClock {
+                    created: Some(1),
+                    updated: Some(3),
+                    busy: Some(2),
+                    idle: self.finished.get().then_some(3),
+                },
+            }
+        }
+    }
+
+    impl NormalHost for Driver<'_> {
+        fn check_boundary(
+            &self,
+            _: &RunContext,
+            _: &Task,
+            spec: &SessionSpec,
+            meta: &PromptMetadata,
+        ) -> Result<PathBuf, BoundaryRefusal> {
+            if self.remove_policy {
+                fs::remove_dir_all(self.repo.state.join("routing")).unwrap();
+            }
+            self.checked.replace(Some((spec.clone(), meta.clone())));
+            self.root.clone().ok_or(BoundaryRefusal)
+        }
+    }
+
+    impl Host for Driver<'_> {
+        fn create_session(&self, spec: &SessionSpec) -> Result<SessionState, HostError> {
+            assert_eq!(spec, &self.checked.borrow().as_ref().unwrap().0);
+            assert_eq!(
+                success(output(&mut self.repo.normal("preview")))["next"],
+                "reconcile"
+            );
+            self.creates.set(self.creates.get() + 1);
+            Ok(self.view(spec))
+        }
+        fn set_model(&self, _: &SessionId, _: &ModelRef) -> Result<(), HostError> {
+            panic!("model must travel on create")
+        }
+        fn prompt(&self, session: &SessionId, prompt: &Prompt) -> Result<Admission, HostError> {
+            let checked = self.checked.borrow();
+            let (spec, meta) = checked.as_ref().unwrap();
+            assert_eq!(session, &spec.id);
+            assert_eq!(prompt.text.len(), meta.bytes);
+            self.prompts.set(self.prompts.get() + 1);
+            if self.lose_ack {
+                return Err(HostError::Timeout);
+            }
+            Ok(Admission {
+                id: "input".into(),
+                session_id: Some(session.to_string()),
+                seq: None,
+            })
+        }
+        fn state(&self, session: &SessionId) -> Result<SessionState, HostError> {
+            let checked = self.checked.borrow();
+            let spec = &checked.as_ref().unwrap().0;
+            assert_eq!(session, &spec.id);
+            self.polls.set(self.polls.get() + 1);
+            Ok(self.view(spec))
+        }
+    }
+
+    fn commit(repo: &Repo, path: &str) {
+        strings(&repo.assigned, &["add", path]);
+        strings(
+            &repo.assigned,
+            &[
+                "-c",
+                "user.name=Worker",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-m",
+                "candidate",
+            ],
+        );
+    }
+
+    #[test]
+    fn lost_admission_then_live_then_terminal_yields_one_scoped_candidate() {
+        let repo = Repo::new("sha256");
+        let mut plan: Value = serde_json::from_str(ROUTING_PLAN).unwrap();
+        plan["tasks"][0]["writes"] = json!(["tracked.txt"]);
+        let mut other = plan["tasks"][0].clone();
+        other["id"] = json!("other");
+        other["goal"] = json!("Document");
+        other["writes"] = json!(["other.md"]);
+        plan["tasks"].as_array_mut().unwrap().push(other);
+        fs::write(&repo.plan, plan.to_string()).unwrap();
+        success(output(&mut repo.run("init")));
+        let mut driver = Driver::new(&repo);
+        driver.lose_ack = true;
+        assert_eq!(driver.step(), ExitCode::FAILURE);
+        assert_eq!(
+            driver
+                .checked
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .0
+                .model
+                .provider_id,
+            "opencode"
+        );
+        assert_eq!(success(output(&mut repo.run("status")))["dispatches"], 1);
+        fs::write(repo.assigned.join("tracked.txt"), "candidate\n").unwrap();
+        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        commit(&repo, "tracked.txt");
+        driver.finished.set(true);
+        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        let before = tree(&repo.state);
+        let review = success(output(&mut repo.normal("preview")));
+        assert_eq!(review["next"], "review");
+        assert_eq!(review["exit"], "completed");
+        assert_eq!(review["verified"], false);
+        assert_eq!(review["changed_paths"], json!(["tracked.txt"]));
+        assert_eq!(review["attempt"]["number"], 1);
+        assert_eq!(
+            review["candidate"],
+            strings(&repo.assigned, &["rev-parse", "HEAD"])
+        );
+        assert_eq!(
+            strings(&repo.assigned, &["show", "HEAD:tracked.txt"]),
+            "candidate"
+        );
+        assert_eq!(
+            strings(&repo.source, &["show", "HEAD:tracked.txt"]),
+            "baseline"
+        );
+        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        fs::write(repo.assigned.join("extra.txt"), "outside").unwrap();
+        commit(&repo, "extra.txt");
+        refusal(
+            output(&mut repo.normal("preview")),
+            1,
+            "normal.candidate_rejected",
+        );
+        assert_eq!(tree(&repo.state), before);
+        assert_eq!(
+            (
+                driver.creates.get(),
+                driver.prompts.get(),
+                driver.polls.get()
+            ),
+            (1, 1, 2)
+        );
+    }
+
+    fn routed() -> Repo {
+        let repo = Repo::new("sha1");
+        fs::write(&repo.plan, ROUTING_PLAN).unwrap();
+        let routing = Routing::new();
+        let (policy, _) = routing.compiled("active.json", None);
+        success(output(&mut repo.run("init")));
+        success(output(
+            routing
+                .run_command("activate", &repo)
+                .arg("--policy")
+                .arg(policy),
+        ));
+        repo
+    }
+
+    #[test]
+    fn driver_must_prove_boundary_and_policy_must_survive_the_check() {
+        let repo = routed();
+        let before = tree(&repo.state);
+        let mut driver = Driver::new(&repo);
+        driver.root = None;
+        assert_eq!(driver.step(), ExitCode::FAILURE);
+        driver.root = Some(repo.source.clone());
+        assert_eq!(driver.step(), ExitCode::FAILURE);
+        assert_eq!(tree(&repo.state), before);
+        let journal = fs::read(repo.state.join("checkpoint.json")).unwrap();
+        driver.root = Some(repo.assigned.clone());
+        driver.remove_policy = true;
+        assert_eq!(driver.step(), ExitCode::from(3));
+        assert_eq!(
+            fs::read(repo.state.join("checkpoint.json")).unwrap(),
+            journal
+        );
+        assert_eq!(driver.creates.get(), 0);
+    }
+
+    #[test]
+    fn worker_failure_leaves_dirty_files_and_the_decision_with_the_operator() {
+        let repo = routed();
+        let mut driver = Driver::new(&repo);
+        driver.failed = true;
+        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        let path = repo.assigned.join("tracked.txt");
+        fs::write(&path, "partial").unwrap();
+        driver.finished.set(true);
+        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        let before = tree(&repo.state);
+        let result = success(output(&mut repo.normal("preview")));
+        assert_eq!(result["next"], "operator");
+        assert_eq!(result["exit"], "failed");
+        assert_eq!(result["verified"], false);
+        assert!(result.get("candidate").is_none());
+        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        assert_eq!(tree(&repo.state), before);
+        assert_eq!(fs::read_to_string(path).unwrap(), "partial");
+        assert_eq!(driver.prompts.get(), 1);
+    }
+
+    #[test]
+    fn archived_primary_is_dispatched_but_archive_loss_does_not_block_recovery() {
+        let repo = routed();
+        let driver = Driver::new(&repo);
+        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        assert_eq!(
+            driver.checked.borrow().as_ref().unwrap().0.model,
+            ModelRef::new("opencode", "host-m-a")
+        );
+        fs::remove_dir_all(repo.state.join("routing")).unwrap();
+        driver.finished.set(true);
+        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        assert_eq!(
+            success(output(&mut repo.normal("preview")))["next"],
+            "review"
+        );
+        assert_eq!(
+            (
+                driver.creates.get(),
+                driver.prompts.get(),
+                driver.polls.get()
+            ),
+            (1, 1, 1)
+        );
     }
 }
 
