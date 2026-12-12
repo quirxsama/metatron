@@ -734,6 +734,49 @@ fn the_same_fixture_produces_identical_prompt_bytes() {
 }
 
 #[test]
+fn preflight_rejects_changed_work_even_when_task_ids_match() {
+    let source = plan_source(&[]);
+    let (_dir, mut runtime, _) = run_fixture(&source);
+    let mut changed: serde_json::Value = serde_json::from_str(&source).unwrap();
+    changed["tasks"][1]["goal"] = json!("A different assignment");
+    let plan = parse_plan(&changed.to_string());
+    let host = FakeHost::default();
+    let before = summarize(&runtime);
+    let error =
+        dispatch_wave(&mut runtime, &plan, &profile(&source, None), &host, 0, None).unwrap_err();
+    assert_eq!(error.code(), "routing.dispatch.plan_mismatch");
+    assert!(host.created().is_empty());
+    assert_eq!(summarize(&runtime), before);
+}
+
+#[test]
+fn preflight_rejects_an_invalid_second_route_before_starting_the_first() {
+    let source = plan_source(&[]);
+    let (_dir, mut runtime, plan) = activated_run(&source);
+    let host = FakeHost::default();
+    let before = summarize(&runtime);
+    let mut invalid = route("host-b");
+    invalid.chain_index = 1;
+    let routes = RouteTable::new()
+        .with("a", route("host-a"))
+        .with("b", invalid);
+    let error = dispatch_routed_wave(
+        &mut runtime,
+        &plan,
+        &profile(&source, None),
+        &host,
+        0,
+        &routes,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), "routing.dispatch.route");
+    assert_eq!(error.task(), Some("b"));
+    assert!(host.created().is_empty());
+    assert_eq!(summarize(&runtime), before);
+}
+
+#[test]
 fn an_oversized_second_prompt_refuses_the_entire_wave() {
     let mut source: serde_json::Value = serde_json::from_str(&plan_source(&[])).unwrap();
     source["tasks"][1]["writes"] = json!(

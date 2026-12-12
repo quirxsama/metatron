@@ -18,4 +18,9 @@ All rows are necessary for a stable 4.0.0 release. No completion claim follows s
 | Hardening | Unit, integration, realistic end-to-end and platform suites; independent security review complete with critical/high issues resolved and remaining lower findings disclosed. |
 | Distribution | Portable ZIP, source and tested binaries with checksums, owner-reviewed Pro legal terms, retained MIT/third-party notices, installers with addressed backup/rollback cases, compliant marketplace artifacts and actual demos. Owner approval for remote publication. |
 
-**Current release state:** not qualified. The only recorded baseline is 3.0 deterministic helper verification, not integration or commercial evidence.
+**Full release gate: not qualified.** The [implementation ledger](ROADMAP.md)
+records Linux CLI and MCP observer checks, a real adapter round trip, and
+fake-host tests of journal-bound dispatch and reconciliation. The adapter
+round trip did not exercise the ledger. End-to-end recovery, effective worker
+permissions, served-model identity and the [comparative suite](BENCHMARK_PLAN.md)
+remain unverified. The published Community build does not close these gates.

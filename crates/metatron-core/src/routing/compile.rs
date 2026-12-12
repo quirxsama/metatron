@@ -139,6 +139,10 @@ pub const MAX_OVERRIDE_ENTRIES: usize = 64;
 pub const CODE_ARITHMETIC_OVERFLOW: &str = "routing.policy.arithmetic_overflow";
 /// The emitted artifact exceeds [`MAX_POLICY_BYTES`].
 pub const CODE_POLICY_TOO_LARGE: &str = "routing.policy.too_large";
+/// A caller tried to use a policy at or after its freshness deadline.
+pub const CODE_POLICY_EXPIRED: &str = "routing.policy.expired";
+/// The journal's active artifact could not be verified before dispatch.
+pub const CODE_EVIDENCE_MISSING: &str = "routing.policy.evidence_missing";
 /// A separately supplied override document is malformed.
 pub const CODE_OVERRIDE_INVALID: &str = "routing.override.invalid";
 
@@ -192,6 +196,8 @@ impl RefusalClass {
             | spend::CODE_SPEND_DISPATCH_CEILING
             | spend::CODE_SPEND_COST_TIER
             | CODE_ARITHMETIC_OVERFLOW
+            | CODE_POLICY_EXPIRED
+            | CODE_EVIDENCE_MISSING
             | CODE_POLICY_TOO_LARGE => Self::CompileRefusal,
             _ => Self::InvalidInput,
         }

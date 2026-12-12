@@ -191,6 +191,18 @@ fn digest_hex(text: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+impl RouteBinding {
+    /// Structural check for new reservations, not proof of policy membership.
+    pub fn is_valid(&self) -> bool {
+        let valid_slot = match self.intent {
+            RouteIntent::Primary | RouteIntent::Escalation => self.chain_index == 0,
+            RouteIntent::Fallback => self.chain_index > 0,
+        };
+        valid_slot && route_binding_valid(self.chain_index, &self.provider, &self.model)
+    }
+}
+
+// Historical v4 journals guaranteed the bounds but not the intent/index pairing.
 fn route_binding_valid(chain_index: u8, provider: &str, model: &str) -> bool {
     chain_index <= MAX_ROUTE_CHAIN_INDEX
         && nonblank(provider)
@@ -1335,10 +1347,7 @@ impl Run {
             .ok_or(LifecycleError::ROUTING_ACTIVATION_REQUIRED)?
             .policy_digest
             .clone();
-        require_lifecycle(
-            route_binding_valid(binding.chain_index, &binding.provider, &binding.model),
-            LifecycleError::ROUTING_BINDING_INVALID,
-        )?;
+        require_lifecycle(binding.is_valid(), LifecycleError::ROUTING_BINDING_INVALID)?;
         let attempts = self.progress(task)?.attempts;
         require(
             self.ready().contains(&task),
@@ -3551,6 +3560,50 @@ mod tests {
             serde_json::to_value(RouteIntent::Fallback).unwrap(),
             json!("fallback")
         );
+    }
+
+    #[test]
+    fn new_reservations_require_the_index_of_their_intent() {
+        let mut run = fresh("tree-A");
+        run.activate_routing(activation(&run, &"b".repeat(64)))
+            .unwrap();
+        let before = stored(&run);
+        for (intent, index) in [
+            (RouteIntent::Primary, 1),
+            (RouteIntent::Fallback, 0),
+            (RouteIntent::Fallback, 9),
+            (RouteIntent::Escalation, 1),
+        ] {
+            assert_eq!(
+                run.reserve_routed(
+                    "A",
+                    RouteBinding {
+                        intent,
+                        ..route(index)
+                    }
+                )
+                .unwrap_err(),
+                LifecycleError::ROUTING_BINDING_INVALID
+            );
+            assert_eq!(stored(&run), before);
+        }
+        for (intent, index) in [
+            (RouteIntent::Fallback, 1),
+            (RouteIntent::Fallback, 8),
+            (RouteIntent::Escalation, 0),
+        ] {
+            let mut run = fresh("tree-A");
+            run.activate_routing(activation(&run, &"b".repeat(64)))
+                .unwrap();
+            run.reserve_routed(
+                "A",
+                RouteBinding {
+                    intent,
+                    ..route(index)
+                },
+            )
+            .unwrap();
+        }
     }
 
     #[test]

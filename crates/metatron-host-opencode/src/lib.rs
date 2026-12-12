@@ -78,11 +78,11 @@ mod testing;
 
 pub use client::OpenCodeHost;
 pub use conductor::{
-    CODE_HOST, CODE_PROMPT, CODE_RECONCILE, CODE_RESERVE, CODE_ROUTE, CODE_SNAPSHOT,
-    DEFAULT_MODEL_ID, DispatchError, Host, MAX_PROMPT_BYTES, OperatorNeed, OperatorReason,
-    ReconcileOutcome, ReconcileReport, ReconciledAttempt, ReservedTask, RouteDispatch,
-    RouteEvidence, RouteTable, SpawnRecord, TRUNCATED_MARKER, WaveReport, WaveSelection,
-    dispatch_routed_wave, dispatch_selected_wave, dispatch_wave, reconcile,
+    CODE_HOST, CODE_PLAN_MISMATCH, CODE_PROMPT, CODE_RECONCILE, CODE_RESERVE, CODE_ROUTE,
+    CODE_SNAPSHOT, DEFAULT_MODEL_ID, DispatchError, Host, MAX_PROMPT_BYTES, OperatorNeed,
+    OperatorReason, ReconcileOutcome, ReconcileReport, ReconciledAttempt, ReservedTask,
+    RouteDispatch, RouteEvidence, RouteTable, SpawnRecord, TRUNCATED_MARKER, WaveReport,
+    WaveSelection, dispatch_routed_wave, dispatch_selected_wave, dispatch_wave, reconcile,
 };
 pub use error::HostError;
 pub use sse::{

@@ -37,6 +37,24 @@ launch, execution, integration and verification separately. Count reviewer
 dispatches and repeated checks alongside wall time; a run that finishes
 without the required final checks or review is not an accepted run.
 
+## Normal-mode decision
+
+After the ledger-bound smoke, compare a single agent, v3 and normal v4 on
+the same pinned inputs with the same model access, checks and budget. The
+smoke is an integration check and does not count as a timed trial.
+
+| Case | What would justify orchestration? |
+| --- | --- |
+| Localized, low-risk fix | Complete the change directly with the required checks. Count redundant planning, delegation and repeat reviews as overhead. |
+| Two disjoint changes and a shared integration check | Run independent work in parallel, integrate once and verify the joined result. Include coordination, retries and review in elapsed time. |
+| Interrupted worker | Reopen and reconcile without duplicate work or losing a dirty worktree. Count operator intervention and time to verified recovery. |
+
+Compare verified completions first. A failed or skipped required check cannot
+win on speed. With equivalent coverage and success, compare time to acceptance
+and total observed spend, including the conductor. Report missing costs as
+unknown. Keep the simpler path when the extra workers provide no repeatable
+benefit. Independent review required by risk applies to every path.
+
 ## Real-world workload regression
 
 The 3.0 Kanban dashboard demonstration exceeded 77 minutes without completing. Reconstruct that workload as a pinned end-to-end fixture and treat wall time to acceptance as the primary metric, decomposed into planning overhead, dispatch latency, worker execution, dependency wait, integration, verification and retries. Compare a conventional single agent, Metatron 3.0, optimized Community 4.0 and Hermes profiles using comparable models, requirements and acceptance criteria. A faster run that skips verification does not count; report coverage and NOT-RUN checks explicitly. The microbenchmark above measures helper overhead only and cannot substitute for this suite.

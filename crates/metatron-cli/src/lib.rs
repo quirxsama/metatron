@@ -334,8 +334,7 @@ fn compile_failure(error: CompileError) -> Failure {
     RoutingFailure::refusal(error.class(), error.code(), error.message(), error.task())
 }
 
-/// `routing preview` and `routing status` share one read-time refusal code:
-/// neither can report an expiry without a wall clock, and neither invents one.
+/// Expiry checks require a wall clock for both reports and mutations.
 const CLOCK_UNAVAILABLE: &str = "routing.clock.unavailable";
 /// The run directory carries more than one archived policy.
 const POLICY_AMBIGUOUS: &str = "routing.status.policy_ambiguous";
@@ -453,6 +452,9 @@ fn routing_activate(mut args: impl Iterator<Item = OsString>) -> Result<Response
         ));
     }
 
+    if artifact.is_expired(now_unix_s()?) {
+        return Err(expired_policy());
+    }
     let digest = artifact.policy_digest().to_owned();
     // §6.4: the immutable artifact is archived before the journal names it. A
     // later journal refusal leaves an unreferenced artifact, which is inert.
@@ -540,9 +542,24 @@ fn routing_reserve(mut args: impl Iterator<Item = OsString>) -> Result<Response,
                 None,
             ));
         }
-        let report = artifact
+        // The staging copy identifies the requested policy; only the run's
+        // own digest-verified archive supplies the reservation decision.
+        let dir = Path::new(&state).join("routing");
+        let archived = load_active_policy(&dir, active)
+            .ok()
+            .flatten()
+            .ok_or_else(|| {
+                status_refusal(
+                    compile::CODE_EVIDENCE_MISSING,
+                    "the run's archived policy is missing or cannot be verified",
+                )
+            })?;
+        let report = archived
             .preview(run.validated_plan(), now_unix_s()?)
             .map_err(preview_failure)?;
+        if report.expired() {
+            return Err(expired_policy());
+        }
         let wanted = preview_intent(intent);
         let decision = report
             .decisions()
@@ -639,13 +656,16 @@ fn routing_status(args: impl Iterator<Item = OsString>) -> Result<Response, Fail
 /// authoritative: only `policy-<digest>.json` for that digest is considered. A
 /// missing artifact is reported as missing rather than substituted with another
 /// archived file.
-fn activated_policy(dir: PathBuf, digest: &str, now_unix_s: u64) -> Result<Value, Failure> {
+fn load_active_policy(dir: &Path, digest: &str) -> Result<Option<PolicyArtifact>, Failure> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => verify_policy_dir(&meta).map_err(|_| unreadable_archive())?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(unreadable_archive()),
+    }
     let path = dir.join(format!("policy-{digest}.json"));
     let source = match read_bounded(&path, preview::MAX_ARTIFACT_BYTES) {
         Ok(source) => source,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(json!({"policy_digest": digest, "artifact_missing": true}));
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(artifact_unreadable()),
     };
     let artifact = PolicyArtifact::parse(&source).map_err(preview_failure)?;
@@ -655,6 +675,13 @@ fn activated_policy(dir: PathBuf, digest: &str, now_unix_s: u64) -> Result<Value
             "the archived artifact does not match the active policy digest",
         ));
     }
+    Ok(Some(artifact))
+}
+
+fn activated_policy(dir: PathBuf, digest: &str, now_unix_s: u64) -> Result<Value, Failure> {
+    let Some(artifact) = load_active_policy(&dir, digest)? else {
+        return Ok(json!({"policy_digest": digest, "artifact_missing": true}));
+    };
     Ok(json!({
         "policy_digest": artifact.policy_digest(),
         "valid_until_unix_s": artifact.valid_until_unix_s(),
@@ -822,8 +849,14 @@ fn archive_failed() -> Failure {
     )
 }
 
-/// The wall clock a report is compared against (§3.4 reads no clock at compile;
-/// preview and status are read-only projections and must).
+fn expired_policy() -> Failure {
+    status_refusal(
+        compile::CODE_POLICY_EXPIRED,
+        "the routing policy has reached its validity deadline",
+    )
+}
+
+/// Compilation and journal replay stay clock-free.
 fn now_unix_s() -> Result<u64, Failure> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

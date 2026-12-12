@@ -88,6 +88,11 @@ metatron status --source "$SOURCE" --baseline "$BASELINE" \
   --repo "$WORKTREE" --state "$PRIVATE_DIR" --run-id "$ID"
 ```
 
+`--governance` reports findings separately from plan validity. A structurally
+valid plan can exit `0` with a `reject` finding, for example `duplicate_work`.
+Inspect `governance.findings` before assigning workers. The report does not
+change admission or merge tasks.
+
 Use `status` as the first inspection step. After any `init` error, including
 `output_failed`, run `status` before retrying `init`: a retry of a run whose
 checkpoint was already published reports `state_not_empty`, while `status` shows
@@ -191,6 +196,15 @@ metatron routing preview --policy "$POLICY" --plan "$PLAN"
   `policy_digest` is refused (`routing.policy.digest_mismatch`, exit `2`) instead of being
   reported as an authoritative policy.
 
+### Activating and inspecting a policy
+
+`routing activate` opts a fresh run into checkpoint v4. `routing reserve` consumes
+a dispatch slot for a task on a frozen route; it does not start a worker. Both
+refuse expired policies (`routing.policy.expired`, exit `3`). For reservation,
+`--policy` must match the active digest and the archived copy must still verify
+(`routing.policy.evidence_missing`, exit `3` if missing or unverifiable).
+See [checkpoint v4](docs/design/checkpoint-v4.md#cli) for the commands and limits.
+
 `metatron routing status` reads one run directory's checkpoint and any archived policy the
 run directory carries, and prints the run id, state, revision, ready tasks and routing
 policy. `--run-dir` names the private run directory that holds `checkpoint.json`; the other
@@ -203,16 +217,15 @@ metatron routing status --run-dir "$STATE" --source "$SOURCE" \
 ```
 
 ```json
-{"run_id":"run","state":"running","revision":0,"ready":["build"],
+{"run_id":"run","state":"running","revision":1,"ready":["build"],"active_policy_digest":"…",
  "policy":{"policy_digest":"…","valid_until_unix_s":1700000300,"expired":true}}
 ```
 
-- `policy` is `null` when `<run-dir>/routing/` holds no `policy-<digest>.json` artifact.
-  Nothing is inferred from a preset or a plan.
-- Two archived policies are ambiguous in this slice, because no activation event exists that
-  could name the authoritative digest; status refuses (`routing.status.policy_ambiguous`,
-  exit `2`) rather than choosing. `preset-*`, `snapshot-*`, `overrides-*` and the Pro
-  artifacts in the same directory are not policies and are ignored.
+- With an active digest, status checks only `routing/policy-<digest>.json`. A missing
+  copy yields `policy.artifact_missing: true` even when other policies exist.
+- Before activation, `active_policy_digest` is `null`. No archived policy yields
+  `policy: null`; one can be inspected without activating it. Multiple candidates
+  are ambiguous (`routing.status.policy_ambiguous`, exit `2`).
 - The existing `status` command is unchanged; `routing status` is a separate subcommand and
   is read-only. Neither command writes a policy, mutates a checkpoint or launches anything.
 

@@ -236,7 +236,9 @@ pub const CODE_HOST: &str = "routing.dispatch.host";
 pub const CODE_SNAPSHOT: &str = "routing.dispatch.snapshot";
 /// Stable wire code for a reconciliation write the journal refused.
 pub const CODE_RECONCILE: &str = "routing.dispatch.reconcile";
-/// Stable wire code for a routed wave that names a task with no frozen route.
+/// The caller's proposed work does not match the journal.
+pub const CODE_PLAN_MISMATCH: &str = "routing.dispatch.plan_mismatch";
+/// Stable wire code for an absent or malformed route.
 pub const CODE_ROUTE: &str = "routing.dispatch.route";
 /// The admitted wave contains a required prompt that exceeds the transport cap.
 pub const CODE_PROMPT: &str = "prompt.dispatch.too_large";
@@ -570,6 +572,8 @@ impl fmt::Display for SpawnRecord {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum DispatchError {
+    /// The caller's plan differs from the one stored by this run.
+    PlanMismatch,
     /// The journal could not be read, so no task was chosen and nothing was
     /// reserved.
     ///
@@ -617,10 +621,10 @@ pub enum DispatchError {
         /// the last committed revision.
         committed: Box<ReconcileReport>,
     },
-    /// A routed wave admitted a task the route table does not cover. The wave is
+    /// A routed wave admitted a task without a valid binding. The wave is
     /// refused before the first reservation, so nothing was written.
     Route {
-        /// The first admitted task without a frozen route, in wave order.
+        /// The first admitted task without a valid route, in wave order.
         task: String,
     },
     /// A required prompt exceeds the byte cap. No task was reserved.
@@ -636,6 +640,7 @@ impl DispatchError {
     /// Stable machine-readable code.
     pub fn code(&self) -> &'static str {
         match self {
+            Self::PlanMismatch => CODE_PLAN_MISMATCH,
             Self::Snapshot { .. } => CODE_SNAPSHOT,
             Self::Reserve { .. } => CODE_RESERVE,
             Self::Host { .. } => CODE_HOST,
@@ -649,7 +654,8 @@ impl DispatchError {
     /// committing anything.
     pub fn reserved(&self) -> &[ReservedTask] {
         match self {
-            Self::Snapshot { .. }
+            Self::PlanMismatch
+            | Self::Snapshot { .. }
             | Self::Reconcile { .. }
             | Self::Route { .. }
             | Self::PromptTooLarge { .. } => &[],
@@ -660,7 +666,7 @@ impl DispatchError {
     /// The task the wave stopped at, when there was one.
     pub fn task(&self) -> Option<&str> {
         match self {
-            Self::Snapshot { .. } => None,
+            Self::PlanMismatch | Self::Snapshot { .. } => None,
             Self::Reserve { task, .. }
             | Self::Host { task, .. }
             | Self::Route { task }
@@ -673,6 +679,10 @@ impl DispatchError {
 impl fmt::Display for DispatchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::PlanMismatch => write!(
+                f,
+                "{CODE_PLAN_MISMATCH}: plan differs from the run's journal"
+            ),
             Self::Snapshot { error } => write!(f, "{}: {error}", CODE_SNAPSHOT),
             Self::Reserve {
                 task,
@@ -709,7 +719,7 @@ impl fmt::Display for DispatchError {
             ),
             Self::Route { task } => write!(
                 f,
-                "{}: task {task:?} has no frozen route in the table; nothing was reserved",
+                "{}: task {task:?} has no valid route in the table; nothing was reserved",
                 CODE_ROUTE
             ),
             Self::PromptTooLarge { task, bytes } => write!(
@@ -729,7 +739,7 @@ impl std::error::Error for DispatchError {
             // The ambiguity refusal, when there is one, is described by
             // `Display`; a single `source` cannot carry both.
             Self::Host { error, .. } => Some(error),
-            Self::Route { .. } | Self::PromptTooLarge { .. } => None,
+            Self::PlanMismatch | Self::Route { .. } | Self::PromptTooLarge { .. } => None,
         }
     }
 }
@@ -745,7 +755,9 @@ impl std::error::Error for DispatchError {
 ///
 /// # Errors
 ///
-/// [`DispatchError::Snapshot`] when the journal cannot be read,
+/// [`DispatchError::Snapshot`] when the journal cannot be read.
+/// [`DispatchError::PlanMismatch`] and [`DispatchError::PromptTooLarge`]
+/// reject the whole wave before the first reservation.
 /// [`DispatchError::Reserve`] when a reservation is refused, and
 /// [`DispatchError::Host`] when a session or prompt call fails after its
 /// reservation committed. Every variant carries the committed prefix.
@@ -771,7 +783,7 @@ pub fn dispatch_wave(
 /// Reserves and starts at most one admitted wave, each task on its frozen route.
 ///
 /// The loop and the failure semantics are those of [`dispatch_wave`], with two
-/// differences. Every admitted task must have a binding in `routes`; a missing
+/// differences. Every admitted task must have a binding in `routes`; a missing or malformed
 /// one refuses the whole wave before the first reservation commits
 /// ([`DispatchError::Route`]). Each reservation is [`Runtime::reserve_routed`],
 /// so the journal records the route in the same transaction, and the session is
@@ -790,7 +802,7 @@ pub fn dispatch_wave(
 /// # Errors
 ///
 /// As [`dispatch_wave`], plus [`DispatchError::Route`] when an admitted task has
-/// no binding.
+/// no valid binding.
 pub fn dispatch_routed_wave(
     runtime: &mut Runtime,
     plan: &ValidatedPlan,
@@ -906,6 +918,9 @@ fn dispatch_wave_inner(
             .snapshot()
             .map_err(|error| DispatchError::Snapshot { error })?;
         let run = snapshot.run();
+        if plan.plan() != run.validated_plan().plan() {
+            return Err(DispatchError::PlanMismatch);
+        }
         let mut ready = run.ready();
         if let Some(task) = selection.exclude_task {
             let mut excluded = BTreeSet::from([task]);
@@ -963,7 +978,7 @@ fn dispatch_wave_inner(
     if let Some(missing) = routes.and_then(|routes| {
         wave.admitted()
             .iter()
-            .find(|task| routes.binding(task).is_none())
+            .find(|task| !routes.binding(task).is_some_and(RouteBinding::is_valid))
     }) {
         return Err(DispatchError::Route {
             task: missing.clone(),

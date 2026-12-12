@@ -58,7 +58,9 @@ dispatches, no open attempt and no recovery fence. It is refused a second time
 - `intent`: `primary`, `fallback` or `escalation`.
 - `chain_index`: position inside the intent's own chain. The primary is `0`, the
   fallbacks are `1..`, and the escalation is `0` because its chain has one entry.
-  The index is bounded at `8`; a larger value is `routing_binding_invalid`.
+  New reservations reject a wrong intent/index pair or an index above `8`
+  (`routing_binding_invalid`). Replay preserves the original v4 bounds check
+  so older journals remain readable.
 - `provider` and `model`: non-blank, at most 128 bytes each.
 
 ## Reservation rules
@@ -91,16 +93,23 @@ metatron routing status --run-dir DIR --source SOURCE --repo ASSIGNED \
   --baseline FULL_OID --run-id ID
 ```
 
-`activate` verifies the artifact's plan digest against the run plan, publishes
+`activate` verifies the artifact's plan digest against the run plan, checks expiry, publishes
 the immutable content-addressed copy at `<run-dir>/routing/policy-<digest>.json`
 (owner-only file, atomic rename, directory sync) and only then commits the
 activation event. A refusal after the artifact write leaves an unreferenced,
-inert file. `reserve` reads the same artifact, requires its digest to equal the
-journal's active digest, and selects the frozen decision by task, intent and
+inert file. `reserve` requires the supplied policy's digest to match the
+journal's active digest. It reopens the matching archive, verifies the digest,
+checks expiry and selects the frozen decision from that archive by task, intent and
 chain index; a slot the artifact does not freeze is refused
 (`routing.reserve.route_unavailable`), never inferred. `status` reports the
 journal's active digest and verifies exactly that artifact; a missing file is
 reported as `artifact_missing`, not replaced with another archived policy.
+
+At or after `valid_until_unix_s`, both CLI mutations refuse with
+`routing.policy.expired`. A missing or unverifiable active archive blocks CLI
+reservation with `routing.policy.evidence_missing` even with a valid staging
+copy. Both exit `3` without a journal write. A refusal does not journal a halt
+or replace the policy; this version permits only one activation per run.
 
 ## Routed dispatch
 
@@ -111,12 +120,16 @@ dispatch_wave(...)          // unchanged: one reserve per admitted task
 dispatch_routed_wave(..., routes: &RouteTable, ...)
 ```
 
-`RouteTable` is a caller projection of the compiled artifact, keyed by task. It
-must be built from the verified artifact by the caller. `Run::reserve_routed`
-requires an active policy and validates binding shape; it does not verify that
-the artifact contains the supplied binding. The routed wave checks the table for every admitted task after
-admission and before its first write; a task without a route fails the wave with
-`DispatchError::Route` and commits nothing, instead of reserving part of it.
+Both paths compare the entire normalized plan against the journal before
+admission (`DispatchError::PlanMismatch`). Matching task IDs alone do not
+establish that the goals, scopes and checks match.
+
+`RouteTable` is a caller projection of the compiled artifact, keyed by task.
+The caller must verify the active artifact, its freshness and membership of
+each route. The library does not run the CLI's archive checks.
+`Run::reserve_routed` requires an active policy and validates binding shape.
+The routed wave rejects an absent or malformed binding for any admitted task
+before reserving or starting the first task (`DispatchError::Route`).
 
 For each admitted task the routed wave reserves with `reserve_routed`, builds
 the create spec from the frozen `RouteBinding` (`provider`/`model`) rather than
@@ -157,9 +170,8 @@ on `SpawnRequested`, the resolved model (when reported) on `SpawnConfirmed`,
 - No live routing claim. The requested-and-served model identity proof required
   by `routing-mir.md` §15 is still missing from the host adapter; the routed wave
   reports `Resolved` or `Unreported`, never "served".
-- No automatic fallback or escalation advance, no route-failure accounting, no
-  halt on missing evidence, and no artifact re-verification on resume. Those need
-  journaled outcomes this slice does not add.
+- No automatic fallback or escalation advance, route-failure accounting,
+  persistent halt on missing evidence or general resume-time artifact check.
 - No sidecar authority. The telemetry sidecar stays observation-only; activation
   and reservation authority live solely in the journal.
 - No timestamps. Durations remain unmeasurable from the journal by design.

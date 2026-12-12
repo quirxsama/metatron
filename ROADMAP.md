@@ -22,7 +22,7 @@ Mode: Orchestra, ceilings 10 concurrent workers and 40 dispatches; retries are d
 | P2D | P0 | RAZIEL | Read-only host contract design from Phase 0 findings | Delivered; [contract](ARCHITECTURE.md#host-adapter-and-recovery), no live host probe |
 | P2A | P1R, P2D | MICHAEL | Official OpenCode SDK/API capability probe and native adapter; real Linux checks plus independently labeled mocks | Linux: 68 adapter tests, Clippy, rustdoc; live round trip passed. One ledger-bound dispatch wave and host-view reconciliation of fenced or ambiguous spawns implemented and fake-host verified; live interrupt and recovery unproven |
 | P2B-D | P1B, P1H | RAZIEL | Design the local Git trust boundary and fixture coverage without mutating projects | Delivered; [contract](ARCHITECTURE.md#local-git-inspection), no fixtures run |
-| P2B | P1R, P2B-D | MICHAEL | Project binding, Git worktree isolation/inspection, scope checks and recovery; dirty worktree and symlink cases | Core slice independently verified at `583be0f`; real Git consumer in progress |
+| P2B | P1R, P2B-D | MICHAEL | Project binding, Git worktree isolation/inspection, scope checks and recovery; dirty worktree and symlink cases | Delivered: core `583be0f` and independently verified Git consumer `8b16e21`; inspection is not a sandbox |
 | P2C-D | P1B, P2D | RAZIEL | Specify stdio negotiation and channel-bound authorization before coding | Delivered; [contract](ARCHITECTURE.md#local-mcp), no host probe |
 | P2C | P1R, P2C-D | MICHAEL | Local MCP, tool authorization and protocol tests; mutation cannot fake host observations | Delivered: independently verified; live OpenCode 2.5.0 observer discovery in both protocol families |
 | P3A | P2A, P2B | MICHAEL | Portable v4 skill, profile and specialist contracts, named activation, manual model configuration and migration/install path | Pending |
@@ -36,6 +36,27 @@ Mode: Orchestra, ceilings 10 concurrent workers and 40 dispatches; retries are d
 | P8 | P7 | MICHAEL → RAPHAEL | Separate release candidates, checksums/license notices, installers, docs, genuine demos and owner approval | Pending |
 
 Milestone owners above denote the accountable implementation/review handoff, not a commitment to a dedicated agent per row. Each active assignment must carry objective, constraints, read/write scope, dependencies, acceptance checks, skills, evidence, budget and stop conditions. Parallel workers must have disjoint write scopes; integrate serially. Keep remaining dispatches, accepted decisions, observed commands and unresolved blockers here as work lands.
+
+### Next decision: can normal mode deliver a verified result?
+
+The main table has 20 delivered milestones, four in progress (P1P, P2A, P4,
+P5) and six pending. These are unweighted rows, including design work.
+The prompt branch and [release gates](ACCEPTANCE_CRITERIA.md) are separate.
+
+1. Connect one operator entry point to a journal-bound wave and reconciliation.
+   The CLI currently reserves without launching; the live adapter example runs
+   outside the ledger. Before a routed launch, derive every binding from the
+   active, verified, unexpired archive. Verify effective host permissions
+   separately from the requested rules. A session model echo cannot prove
+   which upstream model served a turn.
+2. Exercise a bounded change, an interruption and reopening against a fake
+   host, then run an approved integration smoke. Require a single attempt per
+   intended dispatch, evidence of the resulting diff, independent checks and
+   no repeated work after recovery. Keep unknown evidence explicit.
+3. Apply the [normal-mode comparison](BENCHMARK_PLAN.md#normal-mode-decision)
+   before optimizing Hermes or building a dashboard around the event stream.
+
+### Historical dispatch ledger
 
 P0 dispatched three native workers, leaving 37 of 40 at that checkpoint. Recorded evidence: all 38 tracked files audited, 20 existing tests passed, two installer syntax checks and Linux dry runs passed, 10 deterministic baseline trials per path. Real provider comparisons require an approved budget. Remote Pro repository creation and marketplace submission are gated on owner approval.
 

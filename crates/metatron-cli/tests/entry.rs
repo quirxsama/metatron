@@ -997,11 +997,100 @@ impl Routing {
 }
 
 #[test]
+fn expired_policy_cannot_opt_a_run_into_routing() {
+    let repo = Repo::new("sha1");
+    fs::write(&repo.plan, ROUTING_PLAN).unwrap();
+    let routing = Routing::new();
+    let (policy, _) = routing.compiled("expired.json", Some(&routing.snapshot));
+    success(output(&mut repo.run("init")));
+    let before = tree(&repo.state);
+    let mut cmd = routing.run_command("activate", &repo);
+    cmd.arg("--policy").arg(policy);
+    refusal(output(&mut cmd), 3, "routing.policy.expired");
+    assert_eq!(tree(&repo.state), before);
+}
+
+#[test]
+fn expired_policy_on_an_existing_run_cannot_reserve() {
+    use metatron_core::{
+        lifecycle::{Checkpoint, ObjectFormat, RoutingActivation},
+        runtime::Runtime,
+        store::CheckpointStore,
+    };
+
+    let repo = Repo::new("sha1");
+    fs::write(&repo.plan, ROUTING_PLAN).unwrap();
+    let routing = Routing::new();
+    let (policy, compiled) = routing.compiled("expired.json", Some(&routing.snapshot));
+    success(output(&mut repo.run("init")));
+
+    // Reproduce a run activated before expiry without sleeping or changing the clock.
+    let digest = compiled["policy_digest"].as_str().unwrap();
+    let archive = repo.state.join("routing");
+    fs::create_dir(&archive).unwrap();
+    fs::set_permissions(&archive, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::copy(&policy, archive.join(format!("policy-{digest}.json"))).unwrap();
+    let store = CheckpointStore::new(&repo.state).unwrap();
+    let checkpoint: Checkpoint = store.read().unwrap();
+    let mut runtime = Runtime::open(store, checkpoint.context().clone(), ObjectFormat::Sha1);
+    let snapshot = runtime.snapshot().unwrap();
+    let plan_digest =
+        metatron_core::routing::compile::plan_digest(snapshot.run().validated_plan()).unwrap();
+    runtime
+        .activate_routing(
+            snapshot.revision(),
+            RoutingActivation {
+                policy_digest: digest.into(),
+                plan_digest,
+                actor: "operator".into(),
+                evidence: "previously active".into(),
+            },
+        )
+        .unwrap();
+    let before = tree(&repo.state);
+    let status = success(output(&mut routing.run_command("status", &repo)));
+    assert_eq!(status["policy"]["expired"], true);
+    let mut cmd = routing.run_command("reserve", &repo);
+    cmd.arg("--policy").arg(policy).args(["--task", "build"]);
+    refusal(output(&mut cmd), 3, "routing.policy.expired");
+    assert_eq!(tree(&repo.state), before);
+}
+
+#[test]
+fn a_staging_copy_cannot_replace_missing_or_swapped_active_evidence() {
+    let repo = Repo::new("sha1");
+    fs::write(&repo.plan, ROUTING_PLAN).unwrap();
+    let routing = Routing::new();
+    let (policy, compiled) = routing.compiled("policy.json", None);
+    let (other, _) = routing.compiled("other.json", Some(&routing.snapshot));
+    success(output(&mut repo.run("init")));
+    let mut activate = routing.run_command("activate", &repo);
+    success(output(activate.arg("--policy").arg(&policy)));
+
+    let digest = compiled["policy_digest"].as_str().unwrap();
+    let archived = repo.state.join(format!("routing/policy-{digest}.json"));
+    fs::remove_file(&archived).unwrap();
+    let mut reserve = routing.run_command("reserve", &repo);
+    reserve
+        .arg("--policy")
+        .arg(&policy)
+        .args(["--task", "build"]);
+    let before = tree(&repo.state);
+    refusal(output(&mut reserve), 3, "routing.policy.evidence_missing");
+    assert_eq!(tree(&repo.state), before);
+
+    fs::copy(other, archived).unwrap();
+    let before = tree(&repo.state);
+    refusal(output(&mut reserve), 3, "routing.policy.evidence_missing");
+    assert_eq!(tree(&repo.state), before);
+}
+
+#[test]
 fn routing_activation_archives_the_policy_then_opts_the_run_into_version_four() {
     let repo = Repo::new("sha1");
     fs::write(&repo.plan, ROUTING_PLAN).unwrap();
     let routing = Routing::new();
-    let (policy, compiled) = routing.compiled("policy.json", Some(&routing.snapshot));
+    let (policy, compiled) = routing.compiled("policy.json", None);
     success(output(&mut repo.run("init")));
 
     let mut activate = routing.run_command("activate", &repo);
@@ -1071,7 +1160,7 @@ fn routing_reserve_binds_the_frozen_route_and_refuses_other_slots() {
     let repo = Repo::new("sha1");
     fs::write(&repo.plan, ROUTING_PLAN).unwrap();
     let routing = Routing::new();
-    let (policy, compiled) = routing.compiled("policy.json", Some(&routing.snapshot));
+    let (policy, compiled) = routing.compiled("policy.json", None);
     success(output(&mut repo.run("init")));
 
     let mut before = routing.run_command("reserve", &repo);
