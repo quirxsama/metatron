@@ -68,9 +68,12 @@ The prompt branch and [release gates](ACCEPTANCE_CRITERIA.md) are separate.
    Deleting an idle session and stopping the service produced distinct
    operator reasons without rewriting the checkpoint. Two separate worktrees
    showed overlapping busy sessions, then one completed attempt per ledger.
-   Upstream identity and costs are unknown.
+   A server killed mid-turn retained a single user message after restart.
+   A repeated busy observation no longer writes another recovery event on
+   each checkout poll. Upstream identity, progress after restart and costs
+   are unknown.
 3. **Next:** establish effective permissions and evidence provenance for a
-   native driver. Exercise mid-turn server loss and scoped concurrent writes.
+   native driver. Exercise scoped concurrent writes.
    The standalone CLI refuses to self-authorize either dispatch or verification.
 4. Apply the [normal-mode comparison](BENCHMARK_PLAN.md#normal-mode-decision)
    before optimizing Hermes or building a dashboard around the event stream.

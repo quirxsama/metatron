@@ -329,3 +329,21 @@ the checkouts were clean at the original HEAD.
 
 This measures overlapping host activity, not simultaneous upstream computation,
 write confinement, cost or a speedup.
+
+## 12. Service loss during a busy turn
+
+`python3 scripts/check-live-ledger.py --service-loss --allow-paid-turn opencode-go/deepseek-v4.1-flash`
+starts a disposable loopback server. After the first observed busy state
+and worker binding the supervisor kills only its own service process group.
+The test reopens the journal offline, restarts the service on the same port,
+then polls the original session. It submits no replacement prompt.
+
+On Linux with OpenCode 2.5.0 the offline observation was `host_unavailable`.
+After restart the session reported busy without a terminal outcome. The
+checkout poll reported `observed_busy`; both polls preserved the exact
+revision 6 checkpoint, one dispatch and the recovery fence. The session
+had one user message and was deleted after inspection. HEAD and checkout
+contents were unchanged. A persisted busy timestamp proves neither ongoing
+execution nor eventual completion. The long-lived `reconcile` API still
+allows a controller to take over supervision; the short-lived checkout
+poll avoids spending checkpoint space on that same transition repeatedly.

@@ -419,6 +419,8 @@ impl WaveReport {
 pub struct ReconcileReport {
     /// Attempts that were settled or resumed, in candidate order.
     pub reconciled: Vec<ReconciledAttempt>,
+    /// Bound sessions reported busy by a checkout poll. Their fences remain.
+    pub observed_busy: Vec<AttemptId>,
     /// Decisions the pass deliberately left to the operator, in candidate order.
     pub needs_operator: Vec<OperatorNeed>,
     /// Revision of the journal after the pass; the snapshot revision when
@@ -1386,17 +1388,17 @@ fn record_spawn_ambiguity(
 
 /// What the journal records about one attempt's spawn and terminal state.
 #[derive(Clone, Copy, Debug, Default)]
-struct AttemptFacts {
+struct AttemptFacts<'a> {
     ambiguous: bool,
     terminal: bool,
-    bound: bool,
+    bound: Option<&'a WorkerIdentity>,
 }
 
 /// One attempt reconciliation may act on.
 struct Candidate {
     attempt: AttemptId,
     ambiguous: bool,
-    bound: bool,
+    bound: Option<WorkerIdentity>,
 }
 
 /// The attempts this pass may act on, in `AttemptId` order.
@@ -1419,13 +1421,15 @@ fn candidates(run: &Run) -> Vec<Candidate> {
             EventKind::Trusted(TrustedAction::SpawnAmbiguous(attempt)) => {
                 facts.entry(attempt.clone()).or_default().ambiguous = true;
             }
-            EventKind::Trusted(TrustedAction::Bind { attempt, .. })
-            | EventKind::Trusted(TrustedAction::ReconcileActive { attempt, .. }) => {
-                facts.entry(attempt.clone()).or_default().bound = true;
+            EventKind::Trusted(TrustedAction::Bind { attempt, worker })
+            | EventKind::Trusted(TrustedAction::ReconcileActive { attempt, worker }) => {
+                facts.entry(attempt.clone()).or_default().bound = Some(worker);
             }
-            EventKind::Trusted(TrustedAction::ReconcileStopped { attempt, .. }) => {
+            EventKind::Trusted(TrustedAction::ReconcileStopped {
+                attempt, worker, ..
+            }) => {
                 let fact = facts.entry(attempt.clone()).or_default();
-                fact.bound = true;
+                fact.bound = Some(worker);
                 fact.terminal = true;
             }
             EventKind::Trusted(TrustedAction::Terminal { attempt, .. }) => {
@@ -1443,16 +1447,16 @@ fn candidates(run: &Run) -> Vec<Candidate> {
             Candidate {
                 attempt: attempt.clone(),
                 ambiguous: fact.ambiguous,
-                bound: fact.bound,
+                bound: fact.bound.cloned(),
             },
         );
     }
     for (attempt, fact) in facts {
-        if fact.ambiguous && !fact.terminal && !fact.bound {
+        if fact.ambiguous && !fact.terminal && fact.bound.is_none() {
             found.entry(attempt.clone()).or_insert(Candidate {
                 attempt,
                 ambiguous: true,
-                bound: false,
+                bound: None,
             });
         }
     }
@@ -1490,8 +1494,27 @@ pub fn reconcile<H: Host + ?Sized>(
     host: &H,
     telemetry: Option<&mut TelemetryWriter>,
 ) -> Result<ReconcileReport, DispatchError> {
-    let mut telemetry = telemetry;
-    let result = reconcile_inner(runtime, host, telemetry.as_deref_mut());
+    reconcile_pass(runtime, host, telemetry, false)
+}
+
+/// A short-lived checkout controller does not need to clear the recovery
+/// fence of an already bound busy session: each reopen projects it again.
+/// Use [`reconcile`] to resume supervision in a long-lived runtime.
+pub fn poll_checkout<H: Host + ?Sized>(
+    runtime: &mut Runtime,
+    host: &H,
+    telemetry: Option<&mut TelemetryWriter>,
+) -> Result<ReconcileReport, DispatchError> {
+    reconcile_pass(runtime, host, telemetry, true)
+}
+
+fn reconcile_pass<H: Host + ?Sized>(
+    runtime: &mut Runtime,
+    host: &H,
+    mut telemetry: Option<&mut TelemetryWriter>,
+    poll: bool,
+) -> Result<ReconcileReport, DispatchError> {
+    let result = reconcile_inner(runtime, host, telemetry.as_deref_mut(), poll);
     let run_id = match &telemetry {
         Some(_) => runtime
             .snapshot()
@@ -1525,6 +1548,7 @@ fn reconcile_inner<H: Host + ?Sized>(
     runtime: &mut Runtime,
     host: &H,
     telemetry: Option<&mut TelemetryWriter>,
+    poll: bool,
 ) -> Result<ReconcileReport, DispatchError> {
     let mut telemetry = telemetry;
     let (candidates, mut revision, backend, worktree) = {
@@ -1542,6 +1566,7 @@ fn reconcile_inner<H: Host + ?Sized>(
 
     let mut report = ReconcileReport {
         reconciled: Vec::new(),
+        observed_busy: Vec::new(),
         needs_operator: Vec::new(),
         revision,
     };
@@ -1604,7 +1629,7 @@ fn reconcile_inner<H: Host + ?Sized>(
             // The host is definitively done. Settle the observation; the task is
             // still not verified, integrated or retried.
             Some(outcome) => Some((
-                if candidate.bound {
+                if candidate.bound.is_some() {
                     TrustedAction::Terminal {
                         attempt: attempt.clone(),
                         observation: TerminalObservation::Worker {
@@ -1625,6 +1650,17 @@ fn reconcile_inner<H: Host + ?Sized>(
             // Known but not decidable: "never started" and "finished without a
             // settlement" look the same here.
             None if undecidable => None,
+            None if poll && candidate.bound.is_some() => {
+                if candidate.bound.as_ref() == Some(&worker) {
+                    report.observed_busy.push(attempt);
+                } else {
+                    report.needs_operator.push(OperatorNeed {
+                        attempt,
+                        reason: OperatorReason::SessionMismatch,
+                    });
+                }
+                continue;
+            }
             // The work exists and is still running. Bind it and clear the fence;
             // this resumes observation and starts nothing.
             None => Some((
@@ -1633,7 +1669,7 @@ fn reconcile_inner<H: Host + ?Sized>(
                     worker,
                 },
                 ReconcileOutcome::Resumed,
-                (!candidate.ambiguous && !candidate.bound)
+                (!candidate.ambiguous && candidate.bound.is_none())
                     .then_some(OperatorReason::AmbiguityUnrecorded),
             )),
         };

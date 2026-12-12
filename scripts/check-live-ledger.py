@@ -71,6 +71,14 @@ def stop_service(server):
             server.wait(5)
 
 
+def start_service(root, env):
+    return subprocess.Popen(
+        ["opencode", "serve", "--hostname", "127.0.0.1", "--port", env["METATRON_LIVE_PORT"]],
+        cwd=root, env=env, start_new_session=True, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
 def check_ledger(server, root, env, test):
     command = [
         "cargo", "test", "--locked", "--offline", "-j", "2", "-p",
@@ -78,7 +86,8 @@ def check_ledger(server, root, env, test):
         "--", "--ignored", "--exact", "--nocapture",
     ]
     repo = Path(__file__).resolve().parents[1]
-    if test != "live::session_loss":
+    crash = test == "live::service_loss"
+    if not crash and test != "live::session_loss":
         subprocess.run(command, env=env, cwd=repo, check=True, timeout=210)
         return
     control = Path(root, "control")
@@ -86,18 +95,35 @@ def check_ledger(server, root, env, test):
     env["METATRON_LOSS_CONTROL"] = str(control)
     with subprocess.Popen(command, cwd=repo, env=env, start_new_session=True) as child:
         deadline = time.monotonic() + 210
-        try:
-            while not (control / "stop").exists():
+        def wait_for(request):
+            while not (control / request).exists():
                 if child.poll() is not None or time.monotonic() >= deadline:
-                    raise SystemExit("Loss probe did not reach the service stop request.")
-                time.sleep(0.1)
-            stop_service(server)
+                    raise SystemExit(f"Loss probe did not reach the service {request} request.")
+                time.sleep(0.02)
+
+        restarted = None
+        try:
+            wait_for("stop")
+            if crash:
+                if server.poll() is not None:
+                    raise SystemExit("The disposable service already exited.")
+                os.killpg(server.pid, signal.SIGKILL)
+                server.wait(5)
+            else:
+                stop_service(server)
             (control / "stopped").touch()
+            if crash:
+                wait_for("restart")
+                restarted = start_service(root, env)
+                wait_ready(restarted, int(env["METATRON_LIVE_PORT"]), env["OPENCODE_SERVER_PASSWORD"])
+                (control / "ready").touch()
             if child.wait(30) != 0:
                 raise SystemExit("Loss probe failed after service shutdown.")
         finally:
             if child.poll() is None:
                 os.killpg(child.pid, signal.SIGKILL)
+            if restarted is not None:
+                stop_service(restarted)
 
 
 def main():
@@ -106,10 +132,14 @@ def main():
     mode.add_argument("--allow-paid-turn", choices=[MODEL], help="Submit one prompt (default: check readiness only).")
     mode.add_argument("--allow-paid-pair", choices=[MODEL], help="Submit one prompt in each of two linked worktrees.")
     mode.add_argument("--session-loss", action="store_true", help="Delete an idle session and stop its service without prompting.")
-    parser.add_argument("--interrupt", action="store_true", help="Reopen while busy, interrupt and reconcile the same attempt.")
+    disruption = parser.add_mutually_exclusive_group()
+    disruption.add_argument("--interrupt", action="store_true", help="Reopen while busy, interrupt and reconcile the same attempt.")
+    disruption.add_argument("--service-loss", action="store_true", help="Stop the disposable service while busy, check the offline ledger and restart it.")
     args = parser.parse_args()
     if args.interrupt and not args.allow_paid_turn:
         parser.error("--interrupt requires --allow-paid-turn MODEL")
+    if args.service_loss and not args.allow_paid_turn:
+        parser.error("--service-loss requires --allow-paid-turn MODEL")
     with tempfile.TemporaryDirectory(prefix="metatron-ledger-") as root:
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -121,11 +151,7 @@ def main():
         env.pop("METATRON_LIVE_PAIR", None)
         env.pop("OPENCODE_CONFIG_CONTENT", None)
         Path(root, "opencode.json").write_text(json.dumps(CONFIG), encoding="utf-8")
-        with subprocess.Popen(
-            ["opencode", "serve", "--hostname", "127.0.0.1", "--port", str(port)],
-            cwd=root, env=env, start_new_session=True, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        ) as server:
+        with start_service(root, env) as server:
             try:
                 wait_ready(server, port, password)
                 if args.session_loss:
@@ -140,6 +166,8 @@ def main():
                     print(f"{MODEL} and build agent ready. No prompt submitted.")
                     return
                 test = "live::interrupt_restart" if args.interrupt else "live::routed_restart"
+                if args.service_loss:
+                    test = "live::service_loss"
                 env["METATRON_LIVE_MODEL"] = MODEL
                 check_ledger(server, root, env, test)
             finally:

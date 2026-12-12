@@ -2198,6 +2198,32 @@ mod normal {
     }
 
     #[test]
+    fn polling_a_bound_busy_session_does_not_consume_more_ledger_space() {
+        let repo = routed();
+        let driver = Driver::new(&repo);
+        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        let checkpoint = repo.state.join("checkpoint.json");
+        let bound = fs::read(&checkpoint).unwrap();
+        for _ in 0..3 {
+            assert_eq!(driver.step(), ExitCode::SUCCESS);
+            assert!(
+                fs::read(&checkpoint).unwrap() == bound,
+                "poll rewrote the checkpoint"
+            );
+            assert_eq!(
+                success(output(&mut repo.normal("preview")))["next"],
+                "reconcile"
+            );
+        }
+        driver.finished.set(true);
+        assert_eq!(driver.step(), ExitCode::SUCCESS);
+        assert_ne!(fs::read(checkpoint).unwrap().len(), bound.len());
+        assert_eq!(driver.polls.get(), 5);
+        assert_eq!(driver.prompts.get(), 1);
+    }
+
+    #[test]
     fn measure_counts_a_reopened_normal_worker_once_and_refuses_a_torn_trace() {
         use metatron_host_opencode::telemetry::TelemetryWriter;
         let repo = routed();

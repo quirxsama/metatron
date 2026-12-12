@@ -8,7 +8,9 @@ use metatron_core::{
 use metatron_host_opencode::{
     Admission, ExecutionOutcome, Host, HostError, ModelRef, OpenCodeHost, OperatorReason,
     PermissionEffect, PermissionRule, Prompt, ReconcileOutcome, RouteTable, SessionId, SessionSpec,
-    SessionState, conductor::prepare_checkout, reconcile,
+    SessionState,
+    conductor::{poll_checkout, prepare_checkout},
+    reconcile,
 };
 use std::{
     cell::Cell,
@@ -88,10 +90,22 @@ fn reopen_repo(repo: &Repo, version: u32) -> Runtime {
     Runtime::open(store, checkpoint.context().clone(), ObjectFormat::Sha1)
 }
 
+fn supervisor(request: &str, response: &str) {
+    let control = PathBuf::from(env::var_os("METATRON_LOSS_CONTROL").unwrap());
+    fs::write(control.join(request), b"").unwrap();
+    let start = Instant::now();
+    while !control.join(response).exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "no {response} signal"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
 #[ignore = "requires the disposable OpenCode service supervisor; submits no prompt"]
 fn session_loss() {
-    let control = PathBuf::from(env::var_os("METATRON_LOSS_CONTROL").unwrap());
     let repo = Repo::new("sha1");
     let id = format!(
         "loss-{}",
@@ -139,15 +153,7 @@ fn session_loss() {
         assert_eq!(fs::read(&checkpoint).unwrap(), before);
     };
     check(OperatorReason::SessionNotFound);
-    fs::write(control.join("stop"), b"").unwrap();
-    let start = Instant::now();
-    while !control.join("stopped").exists() {
-        assert!(
-            start.elapsed() < Duration::from_secs(20),
-            "service did not stop"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    supervisor("stop", "stopped");
     assert!(matches!(client.state(&session), Err(HostError::Io(_))));
     check(OperatorReason::HostUnavailable);
     println!(
@@ -165,6 +171,87 @@ fn routed_restart() {
 #[ignore = "requires a disposable loopback OpenCode 2.5.0 server and one interrupted paid turn"]
 fn interrupt_restart() {
     exercise(true);
+}
+
+#[test]
+#[ignore = "requires the disposable crash supervisor and one explicitly approved paid prompt"]
+fn service_loss() {
+    assert!(env::var_os("METATRON_LOSS_CONTROL").is_some());
+    let repo = Repo::new("sha1");
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let (probe, mut preview) = prepare_probe(
+        &repo,
+        &format!("crash-{nonce}"),
+        "No tools or changes. Write 300 words about organizing library books.",
+    );
+    submit(&repo, &probe);
+    observe_busy(&repo, &probe);
+    let checkpoint = repo.state.join("checkpoint.json");
+    let before = fs::read(&checkpoint).unwrap();
+    supervisor("stop", "stopped");
+    let offline = {
+        let mut runtime = reopen_repo(&repo, 4);
+        let report = poll_checkout(&mut runtime, &probe, None).unwrap();
+        let snapshot = runtime.snapshot().unwrap();
+        report.reconciled.is_empty()
+            && report.needs_operator.len() == 1
+            && report.needs_operator[0].reason == OperatorReason::HostUnavailable
+            && snapshot.run().unreconciled().len() == 1
+            && snapshot.run().dispatches() == 1
+            && success(output(&mut preview))["next"] == "reconcile"
+            && fs::read(&checkpoint).unwrap() == before
+    };
+    supervisor("restart", "ready");
+    assert!(
+        offline,
+        "offline observation did not preserve the original attempt"
+    );
+
+    let mut runtime = reopen_repo(&repo, 4);
+    let report = poll_checkout(&mut runtime, &probe, None).unwrap();
+    let snapshot = reopen_repo(&repo, 4).snapshot().unwrap();
+    assert_eq!(snapshot.run().dispatches(), 1);
+    let next = success(output(&mut preview));
+    if report.reconciled.is_empty() {
+        assert_eq!(report.observed_busy.len() + report.needs_operator.len(), 1);
+        assert_eq!(next["next"], "reconcile");
+        assert_eq!(fs::read(&checkpoint).unwrap(), before);
+    } else {
+        assert_eq!(report.reconciled[0].outcome, ReconcileOutcome::Stopped);
+        assert!(snapshot.run().pending_exit("build").is_some());
+    }
+    let state = probe.state(&probe.session).unwrap();
+    assert_eq!(state.id, probe.session.as_str());
+    assert_eq!(state.directory.as_deref(), repo.assigned.to_str());
+    let messages = probe.client.messages(&probe.session, 16).unwrap();
+    assert_eq!(messages.iter().filter(|m| m.kind == "user").count(), 1);
+    if state.terminal_outcome().is_none() {
+        probe.client.interrupt(&probe.session).unwrap();
+    }
+    probe.client.delete_session(&probe.session).unwrap();
+    probe.created.set(false);
+    assert_eq!(
+        strings(&repo.assigned, &["rev-parse", "HEAD"]),
+        repo.baseline
+    );
+    assert_eq!(
+        strings(&repo.assigned, &["status", "--porcelain", "--ignored"]),
+        ""
+    );
+    println!(
+        "{}",
+        json!({
+            "offline_checkpoint_unchanged":offline,"dispatches":snapshot.run().dispatches(),
+            "revision":snapshot.revision(),"next":next["next"],"deleted":true,
+            "user_messages":1, "terminal":state.terminal_outcome().map(|o|o.as_str()),
+            "observed_busy":report.observed_busy.len(),
+            "reconciliation":report.reconciled.iter().map(|r|r.outcome.as_str()).collect::<Vec<_>>(),
+            "needs_operator":report.needs_operator.iter().map(|r|r.reason.as_str()).collect::<Vec<_>>()
+        })
+    );
 }
 
 fn prepare_probe(repo: &Repo, id: &str, goal: &str) -> (Probe, Command) {
@@ -289,25 +376,30 @@ fn exercise(interrupt: bool) {
     submit(&repo, &probe);
     let start = Instant::now();
     if interrupt {
-        loop {
-            let state = probe.state(&probe.session).unwrap();
-            assert!(state.terminal_outcome().is_none(), "turn already ended");
-            if state.time.busy.is_some() && !state.is_idle() {
-                break;
-            }
-            assert!(
-                start.elapsed() < Duration::from_secs(20),
-                "no busy observation"
-            );
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        let mut runtime = reopen_repo(&repo, 4);
-        let live = reconcile(&mut runtime, &probe, None).unwrap();
-        assert_eq!(live.reconciled.len(), 1);
-        assert_eq!(live.reconciled[0].outcome, ReconcileOutcome::Resumed);
+        observe_busy(&repo, &probe);
         assert!(probe.client.interrupt(&probe.session).unwrap().confirmed());
     }
     finish(&repo, &probe, &mut preview, start, interrupt);
+}
+
+fn observe_busy(repo: &Repo, probe: &Probe) {
+    let start = Instant::now();
+    loop {
+        let state = probe.state(&probe.session).unwrap();
+        assert!(state.terminal_outcome().is_none(), "turn already ended");
+        if state.time.busy.is_some() && !state.is_idle() {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "no busy observation"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let mut runtime = reopen_repo(repo, 4);
+    let live = reconcile(&mut runtime, probe, None).unwrap();
+    assert_eq!(live.reconciled.len(), 1);
+    assert_eq!(live.reconciled[0].outcome, ReconcileOutcome::Resumed);
 }
 
 fn finish(repo: &Repo, probe: &Probe, preview: &mut Command, start: Instant, interrupt: bool) {

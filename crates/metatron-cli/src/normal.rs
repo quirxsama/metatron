@@ -18,8 +18,7 @@ use metatron_core::{
 use metatron_git::Worktree;
 use metatron_host_opencode::{
     DispatchError, Host, RouteTable, SessionSpec,
-    conductor::{PreparedWave, prepare_checkout},
-    reconcile,
+    conductor::{PreparedWave, poll_checkout, prepare_checkout},
 };
 use serde_json::json;
 use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
@@ -214,9 +213,10 @@ pub(super) fn command(
         out["next"] = json!("reconcile");
         out["attempts"] = json!(run.unreconciled());
         if step {
-            let report = reconcile(&mut runtime, host.ok_or(HOST_REQUIRED)?, writer)
+            let report = poll_checkout(&mut runtime, host.ok_or(HOST_REQUIRED)?, writer)
                 .map_err(dispatch_error)?;
             out["revision"] = json!(report.revision);
+            out["observed_busy"] = json!(report.observed_busy);
             out["reconciled"] = report
                 .reconciled
                 .iter()
