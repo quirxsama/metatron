@@ -280,6 +280,7 @@ struct FakeInner {
     states: BTreeMap<String, View>,
     state_calls: Vec<SessionId>,
     unreachable: bool,
+    session_missing: bool,
     fail_create_at: Option<usize>,
     fail_prompt_at: Option<usize>,
     fail_state_at: Option<usize>,
@@ -468,6 +469,9 @@ impl Host for FakeHost {
 
     fn state(&self, session: &SessionId) -> Result<SessionState, HostError> {
         let mut inner = self.inner.borrow_mut();
+        if inner.session_missing {
+            return Err(HostError::Status { status: 404 });
+        }
         let index = inner.state_calls.len();
         if inner.unreachable || inner.fail_state_at == Some(index) {
             return Err(HostError::Status { status: 503 });
@@ -1304,6 +1308,36 @@ fn an_ambiguous_prompt_is_resumed_instead_of_retried() {
     let again = reconcile(&mut runtime, &host, None).expect("reconcile runs");
     assert!(again.reconciled.is_empty());
     assert_eq!(again.revision, report.revision);
+}
+
+#[test]
+fn a_missing_session_keeps_the_attempt_fenced_without_resubmission() {
+    let (dir, mut runtime, _) = run_fixture(&plan_source(&[]));
+    let attempt = runtime.reserve(0, "a").unwrap().value.attempt;
+    let mut runtime = reopen(&dir, runtime);
+    let before = summarize(&runtime);
+    let mut host = FakeHost::default();
+    host.inner.get_mut().session_missing = true;
+    for _ in 0..2 {
+        let report = reconcile(&mut runtime, &host, None).unwrap();
+        assert_eq!(report.needs_operator.len(), 1);
+        assert_eq!(
+            report.needs_operator[0].reason.as_str(),
+            "session_not_found"
+        );
+        assert_eq!(report.needs_operator[0].attempt, attempt);
+        assert!(report.reconciled.is_empty());
+        assert_eq!(summarize(&runtime), before);
+        assert!(
+            runtime
+                .snapshot()
+                .unwrap()
+                .run()
+                .unreconciled()
+                .contains(&attempt)
+        );
+    }
+    assert!(host.created().is_empty() && host.prompts().is_empty());
 }
 
 #[test]

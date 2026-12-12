@@ -481,6 +481,9 @@ pub enum OperatorReason {
     /// The host could not be consulted, so nothing about the attempt is known.
     /// The fence stays and no write is attempted.
     HostUnavailable,
+    /// The session lookup returned 404. This does not establish whether the
+    /// worker ran, so the attempt stays fenced just as for a transport error.
+    SessionNotFound,
     /// The observed session ID or checkout does not match this reservation.
     SessionMismatch,
     /// The host's answer cannot be told apart from "never started" and "finished
@@ -498,6 +501,7 @@ impl OperatorReason {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::HostUnavailable => "host_unavailable",
+            Self::SessionNotFound => "session_not_found",
             Self::SessionMismatch => "session_mismatch",
             Self::AmbiguousOutcome => "ambiguous_outcome",
             Self::AmbiguityUnrecorded => "ambiguity_unrecorded",
@@ -1554,10 +1558,13 @@ fn reconcile_inner<H: Host + ?Sized>(
             Ok(state) => state,
             // Nothing is known, so nothing is written: the fence and the
             // ambiguity marker stay exactly as they are.
-            Err(_) => {
+            Err(error) => {
                 report.needs_operator.push(OperatorNeed {
                     attempt,
-                    reason: OperatorReason::HostUnavailable,
+                    reason: match error {
+                        HostError::Status { status: 404 } => OperatorReason::SessionNotFound,
+                        _ => OperatorReason::HostUnavailable,
+                    },
                 });
                 continue;
             }

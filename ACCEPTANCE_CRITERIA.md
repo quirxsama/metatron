@@ -20,10 +20,11 @@ All rows are necessary for a stable 4.0.0 release. No completion claim follows s
 
 **Full release gate: not qualified.** The [implementation ledger](ROADMAP.md)
 records Linux CLI, PTY and MCP observer checks. Live routed completion
-and interruption reconciled after reopening the ledger. Real linked Git tests
+and interruption reconciled after reopening the ledger. A deleted idle session
+and an offline service retained the original reservation. Real linked Git tests
 with a fake driver cover repeated recovery, commit-bound reports, bounded
 rechecks, serial handoff, exact merge inspection and joint acceptance.
-They do not establish authentication of real runners or reviewers. Host
-loss, concurrent native workers, effective permissions, served-model
+They do not establish authentication of real runners or reviewers. Mid-turn
+host loss, concurrent native workers, effective permissions, served-model
 identity and the [comparative suite](BENCHMARK_PLAN.md) remain unverified.
 The published Community build does not close these gates.

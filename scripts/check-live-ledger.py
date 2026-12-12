@@ -61,9 +61,50 @@ def wait_ready(server, port, password):
     raise SystemExit("Model and build agent were not ready. No prompt submitted.")
 
 
+def stop_service(server):
+    if server.poll() is None:
+        os.killpg(server.pid, signal.SIGTERM)
+        try:
+            server.wait(8)
+        except subprocess.TimeoutExpired:
+            os.killpg(server.pid, signal.SIGKILL)
+            server.wait(5)
+
+
+def check_ledger(server, root, env, test):
+    command = [
+        "cargo", "test", "--locked", "--offline", "-j", "2", "-p",
+        "metatron-cli", "--test", "entry", test,
+        "--", "--ignored", "--exact", "--nocapture",
+    ]
+    repo = Path(__file__).resolve().parents[1]
+    if test != "live::session_loss":
+        subprocess.run(command, env=env, cwd=repo, check=True, timeout=210)
+        return
+    control = Path(root, "control")
+    control.mkdir(mode=0o700)
+    env["METATRON_LOSS_CONTROL"] = str(control)
+    with subprocess.Popen(command, cwd=repo, env=env, start_new_session=True) as child:
+        deadline = time.monotonic() + 210
+        try:
+            while not (control / "stop").exists():
+                if child.poll() is not None or time.monotonic() >= deadline:
+                    raise SystemExit("Loss probe did not reach the service stop request.")
+                time.sleep(0.1)
+            stop_service(server)
+            (control / "stopped").touch()
+            if child.wait(30) != 0:
+                raise SystemExit("Loss probe failed after service shutdown.")
+        finally:
+            if child.poll() is None:
+                os.killpg(child.pid, signal.SIGKILL)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--allow-paid-turn", choices=[MODEL], help="Submit one prompt (default: check readiness only).")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--allow-paid-turn", choices=[MODEL], help="Submit one prompt (default: check readiness only).")
+    mode.add_argument("--session-loss", action="store_true", help="Delete an idle session and stop its service without prompting.")
     parser.add_argument("--interrupt", action="store_true", help="Reopen while busy, interrupt and reconcile the same attempt.")
     args = parser.parse_args()
     if args.interrupt and not args.allow_paid_turn:
@@ -74,7 +115,8 @@ def main():
             port = sock.getsockname()[1]
         password = secrets.token_urlsafe(32)
         env = dict(os.environ, TMPDIR=root, METATRON_LIVE_PORT=str(port),
-                   METATRON_LIVE_MODEL=MODEL, OPENCODE_SERVER_PASSWORD=password)
+                   OPENCODE_SERVER_PASSWORD=password)
+        env.pop("METATRON_LIVE_MODEL", None)
         env.pop("OPENCODE_CONFIG_CONTENT", None)
         Path(root, "opencode.json").write_text(json.dumps(CONFIG), encoding="utf-8")
         with subprocess.Popen(
@@ -84,22 +126,17 @@ def main():
         ) as server:
             try:
                 wait_ready(server, port, password)
+                if args.session_loss:
+                    check_ledger(server, root, env, "live::session_loss")
+                    return
                 if not args.allow_paid_turn:
                     print(f"{MODEL} and build agent ready. No prompt submitted.")
                     return
                 test = "live::interrupt_restart" if args.interrupt else "live::routed_restart"
-                subprocess.run([
-                    "cargo", "test", "--locked", "--offline", "-j", "2", "-p",
-                    "metatron-cli", "--test", "entry", test,
-                    "--", "--ignored", "--exact", "--nocapture",
-                ], env=env, cwd=Path(__file__).resolve().parents[1], check=True, timeout=210)
+                env["METATRON_LIVE_MODEL"] = MODEL
+                check_ledger(server, root, env, test)
             finally:
-                if server.poll() is None:
-                    os.killpg(server.pid, signal.SIGTERM)
-                    try:
-                        server.wait(8)
-                    except subprocess.TimeoutExpired:
-                        os.killpg(server.pid, signal.SIGKILL)
+                stop_service(server)
 
 
 if __name__ == "__main__":

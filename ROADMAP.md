@@ -20,7 +20,7 @@ Mode: Orchestra, ceilings 10 concurrent workers and 40 dispatches; retries are d
 | P1P | P1R, P1D | MICHAEL | Complexity governor, event-driven overhead budgets, evidence reuse and time-aware admission; preservation tests for every gate | Started: normal dispatch enforces governor rejections; `measure` aggregates recorded telemetry offline. Comparative evidence, time-aware admission and overhead budgets remain open |
 | P1SRP | P1R, P1D | MICHAEL | Structured specialist requests, five decisions, deduplication, bounded dispatches and durable audit | Started: pure decision engine, bounded grants and audit replay tested. No durable runtime or specialist dispatch integration yet |
 | P2D | P0 | RAZIEL | Read-only host contract design from Phase 0 findings | Delivered; [contract](ARCHITECTURE.md#host-adapter-and-recovery), no live host probe |
-| P2A | P1R, P2D | MICHAEL | Official OpenCode SDK/API capability probe and native adapter; real Linux checks plus independently labeled mocks | Linux: OpenCode 2.5.0 routed completion and busy-worker interruption reconciled after runtime reopen. Effective permissions, server loss and upstream identity unproven |
+| P2A | P1R, P2D | MICHAEL | Official OpenCode SDK/API capability probe and native adapter; real Linux checks plus independently labeled mocks | Linux: OpenCode 2.5.0 routed completion and busy-worker interruption reconciled after runtime reopen. Session deletion and offline service preserve the fence. Effective permissions and upstream identity unproven |
 | P2B-D | P1B, P1H | RAZIEL | Design the local Git trust boundary and fixture coverage without mutating projects | Delivered; [contract](ARCHITECTURE.md#local-git-inspection), no fixtures run |
 | P2B | P1R, P2B-D | MICHAEL | Project binding, Git worktree isolation/inspection, scope checks and recovery; dirty worktree and symlink cases | Delivered: core `583be0f` and independently verified Git consumer `8b16e21`; inspection is not a sandbox |
 | P2C-D | P1B, P2D | RAZIEL | Specify stdio negotiation and channel-bound authorization before coding | Delivered; [contract](ARCHITECTURE.md#local-mcp), no host probe |
@@ -62,9 +62,11 @@ The prompt branch and [release gates](ACCEPTANCE_CRITERIA.md) are separate.
 2. **Exercised live:** the [routed transport probes](docs/probes/opencode-sdk-1.19.3.md)
    reconciled completion and interruption after runtime reopen, each with
    one dispatch. Only the completed turn had a matching assistant message.
-   Upstream identity and costs are unknown.
+   Deleting an idle session and stopping the service produced distinct
+   operator reasons without rewriting the checkpoint. Upstream identity
+   and costs are unknown.
 3. **Next:** establish effective permissions and evidence provenance for a
-   native driver. Exercise server loss and concurrent workers separately.
+   native driver. Exercise mid-turn server loss and concurrent workers separately.
    The standalone CLI refuses to self-authorize either dispatch or verification.
 4. Apply the [normal-mode comparison](BENCHMARK_PLAN.md#normal-mode-decision)
    before optimizing Hermes or building a dashboard around the event stream.

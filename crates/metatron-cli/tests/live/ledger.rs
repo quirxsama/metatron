@@ -6,9 +6,9 @@ use metatron_core::{
     store::CheckpointStore,
 };
 use metatron_host_opencode::{
-    Admission, ExecutionOutcome, Host, HostError, ModelRef, OpenCodeHost, PermissionEffect,
-    PermissionRule, Prompt, ReconcileOutcome, RouteTable, SessionId, SessionSpec, SessionState,
-    conductor::prepare_checkout, reconcile,
+    Admission, ExecutionOutcome, Host, HostError, ModelRef, OpenCodeHost, OperatorReason,
+    PermissionEffect, PermissionRule, Prompt, ReconcileOutcome, RouteTable, SessionId, SessionSpec,
+    SessionState, conductor::prepare_checkout, reconcile,
 };
 use std::{
     cell::Cell,
@@ -67,6 +67,94 @@ impl Host for Probe {
     }
 }
 
+fn connect() -> OpenCodeHost {
+    let port = env::var("METATRON_LIVE_PORT")
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    let client = OpenCodeHost::connect(
+        &format!("http://127.0.0.1:{port}"),
+        &env::var("OPENCODE_SERVER_PASSWORD").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(client.info().version, "2.5.0");
+    client
+}
+
+fn reopen_repo(repo: &Repo, version: u32) -> Runtime {
+    let store = CheckpointStore::new(&repo.state).unwrap();
+    let checkpoint: Checkpoint = store.read().unwrap();
+    assert_eq!(checkpoint.version(), version);
+    Runtime::open(store, checkpoint.context().clone(), ObjectFormat::Sha1)
+}
+
+#[test]
+#[ignore = "requires the disposable OpenCode service supervisor; submits no prompt"]
+fn session_loss() {
+    let control = PathBuf::from(env::var_os("METATRON_LOSS_CONTROL").unwrap());
+    let repo = Repo::new("sha1");
+    let id = format!(
+        "loss-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    success(output(&mut repo.command(
+        "init",
+        &repo.source,
+        &repo.assigned,
+        &repo.baseline,
+        &repo.state,
+        &id,
+    )));
+    let reopen = || reopen_repo(&repo, 3);
+    let attempt = reopen().reserve(0, "build").unwrap().value.attempt;
+    let client = connect();
+    let session = SessionId::for_attempt(&attempt);
+    let spec = SessionSpec::new(
+        session.clone(),
+        repo.assigned.to_str().unwrap(),
+        ModelRef::new(PROVIDER, MODEL),
+        vec![PermissionRule::new("*", "*", PermissionEffect::Deny)],
+    );
+    client.create_session(&spec).unwrap();
+    client.delete_session(&session).unwrap();
+    let checkpoint = repo.state.join("checkpoint.json");
+    let before = fs::read(&checkpoint).unwrap();
+    let check = |expected| {
+        let mut runtime = reopen();
+        let report = reconcile(&mut runtime, &client, None).unwrap();
+        assert!(report.reconciled.is_empty());
+        assert_eq!(report.needs_operator.len(), 1);
+        assert_eq!(report.needs_operator[0].attempt, attempt);
+        assert_eq!(report.needs_operator[0].reason, expected);
+        let snapshot = runtime.snapshot().unwrap();
+        assert_eq!(snapshot.run().dispatches(), 1);
+        assert!(snapshot.run().unreconciled().contains(&attempt));
+        assert_eq!(
+            prepare_checkout(&snapshot, None).unwrap().tasks().count(),
+            0
+        );
+        assert_eq!(fs::read(&checkpoint).unwrap(), before);
+    };
+    check(OperatorReason::SessionNotFound);
+    fs::write(control.join("stop"), b"").unwrap();
+    let start = Instant::now();
+    while !control.join("stopped").exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "service did not stop"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(matches!(client.state(&session), Err(HostError::Io(_))));
+    check(OperatorReason::HostUnavailable);
+    println!(
+        "Deleted session and offline service: one fenced reservation, unchanged checkpoint, no prompt."
+    );
+}
+
 #[test]
 #[ignore = "requires a disposable loopback OpenCode 2.5.0 server and one paid model turn"]
 fn routed_restart() {
@@ -84,10 +172,6 @@ fn exercise(interrupt: bool) {
         env::var("METATRON_LIVE_MODEL").unwrap(),
         format!("{PROVIDER}/{MODEL}")
     );
-    let port = env::var("METATRON_LIVE_PORT")
-        .unwrap()
-        .parse::<u16>()
-        .unwrap();
     let repo = Repo::new("sha1");
     let selected = format!("{PROVIDER}/{MODEL}");
     fs::write(
@@ -181,18 +265,8 @@ fn exercise(interrupt: bool) {
             chain_index: 0,
         },
     );
-    let reopen = || {
-        let store = CheckpointStore::new(&repo.state).unwrap();
-        let checkpoint: Checkpoint = store.read().unwrap();
-        assert_eq!(checkpoint.version(), 4);
-        Runtime::open(store, checkpoint.context().clone(), ObjectFormat::Sha1)
-    };
-    let client = OpenCodeHost::connect(
-        &format!("http://127.0.0.1:{port}"),
-        &env::var("OPENCODE_SERVER_PASSWORD").unwrap(),
-    )
-    .unwrap();
-    assert_eq!(client.info().version, "2.5.0");
+    let reopen = || reopen_repo(&repo, 4);
+    let client = connect();
     let probe = Probe {
         client,
         session: SessionId::parse(next["session"].as_str().unwrap()).unwrap(),

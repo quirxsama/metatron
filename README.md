@@ -136,7 +136,7 @@ keep them in force. The OpenCode adapter alone does not prove this.
 | `next` | Meaning |
 |---|---|
 | `dispatch` | One ready task on a clean checkout at `base_commit`. Preview shows the requested model and prompt fingerprint. Step checks the driver boundary and journal revision, then reserves before creating or prompting. |
-| `reconcile` | Query existing attempts only, even on a dirty checkout or after policy expiry. Inspect `needs_operator` in the step response. A lost acknowledgment is never an instruction to resend. |
+| `reconcile` | Query existing attempts only, even on a dirty checkout or after policy expiry. Inspect `needs_operator`: `session_not_found` means lookup returned 404, `host_unavailable` covers other lookup failures. Neither releases the reservation or permits resending. |
 | `review` | Inspect `candidate`, `changed_paths` and `stage`. Each step records at most one evidence event for this exact detached commit. |
 | `operator` | Inspect failed or stopped work, a negative observation or a required checkout handoff. No automatic retry or reset. |
 | `blocked` | Resolve governance rejections before launch. Step refuses with `normal.governance_rejected`. |

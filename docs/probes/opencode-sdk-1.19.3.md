@@ -296,3 +296,17 @@ There was no matching assistant message on this interrupted turn. The
 reported zero token count does not establish zero cost. The host stayed
 online; server loss, a missing session and simultaneous workers require
 different tests.
+
+## 10. Deleted session and unavailable service
+
+`python3 scripts/check-live-ledger.py --session-loss` creates one v3
+reservation and an idle session, deletes that session, then shuts down
+only the disposable service. It sends no prompt and cannot be combined
+with `--allow-paid-turn`.
+
+On Linux with OpenCode 2.5.0, reconciliation after the first reopen saw
+HTTP 404 (`session_not_found`); after shutdown it saw a transport failure
+(`host_unavailable`). Neither observation establishes whether a worker ran.
+Both reopens retained one unresolved reservation, admitted zero tasks and
+left the checkpoint byte-identical. This does not simulate a server crash
+while a worker is executing.
