@@ -1,20 +1,15 @@
 //! Read-only join inspection. The owner serializes access to all checkouts.
 
 use super::{
-    Binding, CHECKPOINT, Error, GIT_BINDING, NormalHost, Response, RunState, USAGE, Worktree,
-    planning, reopen, verified_steps,
+    CHECKPOINT, Error, GIT_BINDING, NormalHost, Response, RunState, Worktree, planning, reopen,
+    verified_steps, wave::Group,
 };
-use crate::operand;
 use metatron_core::{
     lifecycle::{ArtifactFingerprint, CheckOutcome, EventKind, ReviewOutcome, TaskState},
     plan::{Role, Task, conflicts},
 };
 use serde_json::json;
-use std::{
-    collections::BTreeSet,
-    ffi::OsString,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeSet, ffi::OsString, path::Path};
 
 /// A clean detached merge with exactly the input tips as parents.
 pub struct JoinCandidate<'a> {
@@ -82,42 +77,16 @@ const MISMATCH: Error = Error(
 );
 
 pub(super) fn command(
-    mut args: impl Iterator<Item = OsString>,
+    args: impl Iterator<Item = OsString>,
     driver: Option<&dyn NormalHost>,
 ) -> Result<Response, Error> {
-    let (mut source, mut repo, mut baseline) = (None, None, None);
-    let mut inputs = Vec::new();
-    while let Some(flag) = args.next() {
-        let slot = match flag.to_str() {
-            Some("--source") => &mut source,
-            Some("--repo") => &mut repo,
-            Some("--baseline") => &mut baseline,
-            Some("--input") if inputs.len() < 10 => {
-                inputs.push((
-                    operand(args.next())?.into_string().map_err(|_| USAGE)?,
-                    PathBuf::from(operand(args.next())?),
-                    PathBuf::from(operand(args.next())?),
-                ));
-                continue;
-            }
-            _ => return Err(USAGE),
-        };
-        if slot.replace(operand(args.next())?).is_some() {
-            return Err(USAGE);
-        }
-    }
-    if inputs.len() < 2 {
-        return Err(USAGE);
-    }
-    let source = PathBuf::from(source.ok_or(USAGE)?)
+    let Group { joined, inputs } = Group::parse(args)?;
+    let repo = joined
+        .ok_or(super::USAGE)?
         .canonicalize()
         .map_err(|_| GIT_BINDING)?;
-    let repo = PathBuf::from(repo.ok_or(USAGE)?)
-        .canonicalize()
-        .map_err(|_| GIT_BINDING)?;
-    let baseline = baseline.ok_or(USAGE)?.into_string().map_err(|_| USAGE)?;
     let (integration, candidate) =
-        Worktree::reopen(&source, &repo, &baseline).map_err(|_| GIT_BINDING)?;
+        Worktree::reopen(&inputs[0].source, &repo, &inputs[0].baseline).map_err(|_| GIT_BINDING)?;
     let mut roots = BTreeSet::from([repo.clone()]);
     let mut authors = BTreeSet::new();
     let mut ids = BTreeSet::new();
@@ -125,19 +94,13 @@ pub(super) fn command(
     let mut expected = Vec::new();
     let mut gates = Vec::new();
     let mut previous: Vec<Task> = Vec::new();
-    for (run_id, repo, state) in inputs {
-        let input = reopen(&Binding {
-            source: source.clone(),
-            baseline: baseline.clone(),
-            repo,
-            state,
-            run_id: run_id.clone(),
-        })?;
+    for binding in inputs {
+        let input = reopen(&binding)?;
         let snapshot = input.runtime.snapshot().map_err(|_| CHECKPOINT)?;
         let run = snapshot.run();
         let plan = run.validated_plan();
         let tasks = &plan.plan().tasks;
-        if !ids.insert(run_id)
+        if !ids.insert(binding.run_id)
             || !roots.insert(input.repo.clone())
             || !parents.insert(input.head.clone())
             || run.run_state() != RunState::Running

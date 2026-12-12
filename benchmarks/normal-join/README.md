@@ -58,7 +58,7 @@ optimized mode strips its assertions.
 | `integrity` | Fixed files, including the starter `README.md`; exact starter layout with no extra entries, deleted files or symlinks. One top-level `.git` is allowed for a detached checkout. |
 | `pricing` | Tier boundaries, half-up cent rounding, totals and input validation. |
 | `formatting` | Two decimals, comma grouping, negative sign placement and validation. |
-| `join` | Four exact three-line CLI outputs and four rejected inputs. |
+| `join` | Exact three-line CLI output from the shared entry point across the discount tiers and the grouping boundaries, and four rejected inputs. |
 
 `join` can only pass when both edits are correct at the same time, so a
 missing or partial change fails even if one module is complete.

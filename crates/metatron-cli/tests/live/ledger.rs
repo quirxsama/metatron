@@ -167,12 +167,11 @@ fn interrupt_restart() {
     exercise(true);
 }
 
-fn exercise(interrupt: bool) {
+fn prepare_probe(repo: &Repo, id: &str, goal: &str) -> (Probe, Command) {
     assert_eq!(
         env::var("METATRON_LIVE_MODEL").unwrap(),
         format!("{PROVIDER}/{MODEL}")
     );
-    let repo = Repo::new("sha1");
     let selected = format!("{PROVIDER}/{MODEL}");
     fs::write(
         repo._scratch.path().join("opencode.json"),
@@ -192,18 +191,6 @@ fn exercise(interrupt: bool) {
         .to_string(),
     )
     .unwrap();
-    let id = format!(
-        "smoke-{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let goal = if interrupt {
-        "No tools or changes. Write a 300-word summary of how to organize a library."
-    } else {
-        "No tools or changes. Reply OK to this transport check."
-    };
     let plan = PLAN.replace("Implement", goal);
     fs::write(&repo.plan, &plan).unwrap();
     let routing = Routing::new();
@@ -221,7 +208,7 @@ fn exercise(interrupt: bool) {
         &repo.assigned,
         &repo.baseline,
         &repo.state,
-        &id,
+        id,
     )));
     let mut activate = cli();
     activate
@@ -236,7 +223,7 @@ fn exercise(interrupt: bool) {
         .arg("--baseline")
         .arg(&repo.baseline)
         .arg("--run-id")
-        .arg(&id);
+        .arg(id);
     success(output(&mut activate));
     fs::remove_file(policy).unwrap();
     let mut preview = cli();
@@ -247,7 +234,7 @@ fn exercise(interrupt: bool) {
             &repo.assigned,
             &repo.baseline,
             &repo.state,
-            &id,
+            id,
         )
         .get_args()
         .skip(1),
@@ -256,6 +243,16 @@ fn exercise(interrupt: bool) {
     assert_eq!(next["policy_digest"], compiled["policy_digest"]);
     assert_eq!(next["provider"], PROVIDER);
     assert_eq!(next["model"], MODEL);
+    let probe = Probe {
+        client: connect(),
+        session: SessionId::parse(next["session"].as_str().unwrap()).unwrap(),
+        created: Cell::new(false),
+        submitted: Cell::new(false),
+    };
+    (probe, preview)
+}
+
+fn submit(repo: &Repo, probe: &Probe) {
     let routes = RouteTable::new().with(
         "build",
         RouteBinding {
@@ -265,23 +262,31 @@ fn exercise(interrupt: bool) {
             chain_index: 0,
         },
     );
-    let reopen = || reopen_repo(&repo, 4);
-    let client = connect();
-    let probe = Probe {
-        client,
-        session: SessionId::parse(next["session"].as_str().unwrap()).unwrap(),
-        created: Cell::new(false),
-        submitted: Cell::new(false),
+    let mut runtime = reopen_repo(repo, 4);
+    let snapshot = runtime.snapshot().unwrap();
+    let wave = prepare_checkout(&snapshot, Some(&routes)).unwrap();
+    assert_eq!(
+        wave.dispatch(&mut runtime, probe).unwrap().reserved.len(),
+        1
+    );
+}
+
+fn exercise(interrupt: bool) {
+    let repo = Repo::new("sha1");
+    let id = format!(
+        "smoke-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let goal = if interrupt {
+        "No tools or changes. Write a 300-word summary of how to organize a library."
+    } else {
+        "No tools or changes. Reply OK to this transport check."
     };
-    {
-        let mut runtime = reopen();
-        let snapshot = runtime.snapshot().unwrap();
-        let wave = prepare_checkout(&snapshot, Some(&routes)).unwrap();
-        assert_eq!(
-            wave.dispatch(&mut runtime, &probe).unwrap().reserved.len(),
-            1
-        );
-    }
+    let (probe, mut preview) = prepare_probe(&repo, &id, goal);
+    submit(&repo, &probe);
     let start = Instant::now();
     if interrupt {
         loop {
@@ -296,12 +301,17 @@ fn exercise(interrupt: bool) {
             );
             std::thread::sleep(Duration::from_millis(100));
         }
-        let mut runtime = reopen();
+        let mut runtime = reopen_repo(&repo, 4);
         let live = reconcile(&mut runtime, &probe, None).unwrap();
         assert_eq!(live.reconciled.len(), 1);
         assert_eq!(live.reconciled[0].outcome, ReconcileOutcome::Resumed);
         assert!(probe.client.interrupt(&probe.session).unwrap().confirmed());
     }
+    finish(&repo, &probe, &mut preview, start, interrupt);
+}
+
+fn finish(repo: &Repo, probe: &Probe, preview: &mut Command, start: Instant, interrupt: bool) {
+    let reopen = || reopen_repo(repo, 4);
     let terminal = loop {
         let state = probe.state(&probe.session).unwrap();
         if state.terminal_outcome().is_some() {
@@ -315,7 +325,7 @@ fn exercise(interrupt: bool) {
     };
     let mut runtime = reopen();
     assert_eq!(runtime.snapshot().unwrap().run().unreconciled().len(), 1);
-    let report = reconcile(&mut runtime, &probe, None).unwrap();
+    let report = reconcile(&mut runtime, probe, None).unwrap();
     assert_eq!(report.reconciled.len(), 1);
     assert_eq!(report.reconciled[0].outcome, ReconcileOutcome::Stopped);
     let snapshot = reopen().snapshot().unwrap();
@@ -343,7 +353,7 @@ fn exercise(interrupt: bool) {
         );
         assert_eq!(exit, WorkerExit::Stopped);
         assert!(model.is_none() || matches);
-        assert_eq!(success(output(&mut preview))["next"], "operator");
+        assert_eq!(success(output(preview))["next"], "operator");
     } else {
         assert_eq!(
             terminal.terminal_outcome(),
@@ -360,4 +370,79 @@ fn exercise(interrupt: bool) {
         strings(&repo.assigned, &["status", "--porcelain", "--ignored"]),
         ""
     );
+}
+
+#[test]
+#[ignore = "requires an isolated service and explicit permission for two paid prompts"]
+fn overlapping_workers() {
+    assert_eq!(
+        env::var("METATRON_LIVE_PAIR").unwrap(),
+        format!("{PROVIDER}/{MODEL}")
+    );
+    let left = Repo::new("sha1");
+    let right = normal::sibling(&left);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let left_id = format!("left-{nonce}");
+    let right_id = format!("right-{nonce}");
+    let (a, mut first) = prepare_probe(
+        &left,
+        &left_id,
+        "No tools or changes. Write 120 words about library shelving.",
+    );
+    let (b, mut second) = prepare_probe(
+        &right,
+        &right_id,
+        "No tools or changes. Write 120 words about library catalogs.",
+    );
+    let mut command = cli();
+    command
+        .args(["normal", "wave", "--source"])
+        .arg(&left.source)
+        .arg("--baseline")
+        .arg(&left.baseline);
+    for (repo, id) in [(&left, &left_id), (&right, &right_id)] {
+        command
+            .arg("--input")
+            .arg(id)
+            .arg(&repo.assigned)
+            .arg(&repo.state);
+    }
+    let preview = success(output(&mut command));
+    assert_ne!(a.session, b.session);
+    for (i, probe) in [&a, &b].iter().enumerate() {
+        assert_eq!(preview["workers"][i]["session"], probe.session.as_str());
+        assert_eq!(preview["workers"][i]["provider"], PROVIDER);
+        assert_eq!(preview["workers"][i]["model"], MODEL);
+    }
+    let start = Instant::now();
+    submit(&left, &a);
+    submit(&right, &b);
+    let busy = |p: &Probe| {
+        let state = p.state(&p.session).unwrap();
+        assert!(
+            state.terminal_outcome().is_none(),
+            "no overlapping activity observed"
+        );
+        state.time.busy.filter(|_| !state.is_idle())
+    };
+    loop {
+        if let Some(clock) = busy(&a)
+            && busy(&b).is_some()
+            && busy(&a) == Some(clock)
+        {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "busy observations did not overlap"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    refusal(output(&mut command), 1, "normal.wave_not_ready");
+    finish(&left, &a, &mut first, start, false);
+    finish(&right, &b, &mut second, start, false);
+    println!("Overlapping host activity: two distinct sessions, one dispatch per journal.");
 }

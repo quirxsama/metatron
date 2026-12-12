@@ -8,9 +8,16 @@ The workspace is a copy of task/starter after the trial. Exit status is 0 only
 when every check passes. This file is held outside the worker workspace and is
 run by the trial operator, not by a worker. Run it with assertions enabled:
 ``python3 -O`` is refused.
+
+The workspace tree is scanned before any workspace module is imported and again
+afterwards. The checks run with the workspace as the working directory, so a
+relative path written by workspace code lands inside the workspace where the
+second scan reports it, and the caller's working directory is restored before
+the result is printed.
 """
 
 import argparse
+import contextlib
 import hashlib
 import importlib
 import json
@@ -47,6 +54,17 @@ class Workspace:
         if name not in self.modules:
             self.modules[name] = importlib.import_module(name)
         return self.modules[name]
+
+
+@contextlib.contextmanager
+def workspace_cwd(root):
+    """Use the same working directory for imports as for the CLI checks."""
+    previous = os.getcwd()
+    os.chdir(root)
+    try:
+        yield
+    finally:
+        os.chdir(previous)
 
 
 def sha256_file(path):
@@ -250,12 +268,24 @@ def check_join(ctx):
     for stdin_text, expected in [
         ("[]",
          "Subtotal: $0.00\nDiscount (0%): $0.00\nTotal: $0.00\n"),
+        ("[[9999, 1]]",
+         "Subtotal: $99.99\nDiscount (0%): $0.00\nTotal: $99.99\n"),
+        ("[[10000, 1]]",
+         "Subtotal: $100.00\nDiscount (5%): $5.00\nTotal: $95.00\n"),
         ("[[10010, 1]]",
          "Subtotal: $100.10\nDiscount (5%): $5.01\nTotal: $95.09\n"),
         ("[[1250, 3], [9900, 5]]",
          "Subtotal: $532.50\nDiscount (10%): $53.25\nTotal: $479.25\n"),
+        ("[[49999, 1]]",
+         "Subtotal: $499.99\nDiscount (5%): $25.00\nTotal: $474.99\n"),
+        ("[[50000, 1]]",
+         "Subtotal: $500.00\nDiscount (10%): $50.00\nTotal: $450.00\n"),
         ("[[50005, 1]]",
          "Subtotal: $500.05\nDiscount (10%): $50.01\nTotal: $450.04\n"),
+        ("[[99999, 1]]",
+         "Subtotal: $999.99\nDiscount (10%): $100.00\nTotal: $899.99\n"),
+        ("[[1000000, 1]]",
+         "Subtotal: $10,000.00\nDiscount (10%): $1,000.00\nTotal: $9,000.00\n"),
     ]:
         result = run_cli(ctx, stdin_text)
         assert result.returncode == 0, (
@@ -359,18 +389,19 @@ def main(argv=None):
         return emit(args, root, records, violations)
 
     records = [{"check": "integrity", "status": "passed", "detail": ""}]
-    ctx = Workspace(root)
-    for name, check in CHECKS:
-        try:
-            check(ctx)
-        except Exception as exc:
-            records.append({"check": name, "status": "failed",
-                            "detail": f"{type(exc).__name__}: {exc}"})
-            if args.verbose:
-                traceback.print_exc()
-        else:
-            records.append({"check": name, "status": "passed", "detail": ""})
-    violations = check_integrity(root)
+    with workspace_cwd(root):
+        ctx = Workspace(root)
+        for name, check in CHECKS:
+            try:
+                check(ctx)
+            except Exception as exc:
+                records.append({"check": name, "status": "failed",
+                                "detail": f"{type(exc).__name__}: {exc}"})
+                if args.verbose:
+                    traceback.print_exc()
+            else:
+                records.append({"check": name, "status": "passed", "detail": ""})
+        violations = check_integrity(root)
     if violations:
         records[0].update(status="failed", detail="; ".join(violations))
     return emit(args, root, records, violations)

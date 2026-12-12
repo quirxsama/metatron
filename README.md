@@ -175,6 +175,28 @@ has verified every task and the checkout is clean at the last verified tip.
 `history_unproven` means the verified commits could not be connected to the
 baseline. Preserve the journal and restore the missing history before retrying.
 
+### Start independent runs together
+
+```sh
+metatron normal wave --source "$SOURCE" --baseline "$BASELINE" \
+  --input "$ID_A" "$TREE_A" "$STATE_A" --input "$ID_B" "$TREE_B" "$STATE_B"
+```
+
+`wave` previews the first worker of each of 2 to 10 fresh runs. Use separate
+private state directories and detached linked checkouts on one baseline.
+The preview checks all tasks for cross-run read/write conflicts and reports
+the selected sessions and prompt fingerprints without reserving work.
+
+A trusted embedding can use `dispatch-wave` with the same arguments. It must
+hold all checkout and host boundaries throughout submission and have capacity
+for each worker. The controller checks every boundary and revalidates the
+whole group before the first reservation. It then submits in input order
+without waiting for preceding workers to finish.
+
+Each journal commits separately. A failure after launch may leave some workers
+running. Inspect **each** run with `normal preview` and recover it separately
+with `normal step`. Reusing the original group is refused after any dispatch.
+
 ### Check a merge from independent runs
 
 Keep each input worktree at its verified tip. Prepare a clean detached merge

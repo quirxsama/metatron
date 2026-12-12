@@ -310,3 +310,22 @@ HTTP 404 (`session_not_found`); after shutdown it saw a transport failure
 Both reopens retained one unresolved reservation, admitted zero tasks and
 left the checkpoint byte-identical. This does not simulate a server crash
 while a worker is executing.
+
+## 11. Overlapping activity across two routed worktrees
+
+`python3 scripts/check-live-ledger.py --allow-paid-pair opencode-go/deepseek-v4.1-flash`
+explicitly opts in to two prompts. The probe creates two linked checkouts
+at a shared baseline, activates a separate v4 journal for each and checks
+both session IDs and models against `normal wave`. It submits via the
+transport probe, which requests denied tools, not a trusted `NormalHost`.
+
+On Linux with OpenCode 2.5.0 the first session remained busy with the same
+busy timestamp across a busy observation of the second session. A second
+group preview refused reuse. Both sessions completed, each journal reopened
+with one dispatch and settled at revision 6. Both assistant model references
+matched the request. Session and assistant counters agreed within each
+session (3,675 and 2,577 tokens respectively). Both sessions were deleted;
+the checkouts were clean at the original HEAD.
+
+This measures overlapping host activity, not simultaneous upstream computation,
+write confinement, cost or a speedup.

@@ -17,13 +17,16 @@ use metatron_core::{
 };
 use metatron_git::Worktree;
 use metatron_host_opencode::{
-    DispatchError, Host, RouteTable, SessionSpec, conductor::prepare_checkout, reconcile,
+    DispatchError, Host, RouteTable, SessionSpec,
+    conductor::{PreparedWave, prepare_checkout},
+    reconcile,
 };
 use serde_json::json;
 use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
 
 mod join;
 mod review;
+mod wave;
 pub use join::{JoinCandidate, JoinEvidence};
 
 const HOST_REQUIRED: Error = Error(
@@ -33,6 +36,10 @@ const HOST_REQUIRED: Error = Error(
 const NOT_READY: Error = Error(
     "normal.checkout_not_ready",
     "Check the baseline, checkout, effective host root and task scopes.",
+);
+const BOUNDARY_REFUSED: Error = Error(
+    "normal.boundary_refused",
+    "Effective host constraints are unproven.",
 );
 
 /// The observed boundary is insufficient or could not be established.
@@ -161,6 +168,10 @@ pub(super) fn command(
     let (step, recheck) = match args.next().as_deref().and_then(|arg| arg.to_str()) {
         Some("preview") => (false, None),
         Some("step") => (true, None),
+        Some("wave") => return wave::command(args, None, None),
+        Some("dispatch-wave") => {
+            return wave::command(args, Some(host.ok_or(HOST_REQUIRED)?), writer);
+        }
         Some("join") => return join::command(args, None).map_err(Into::into),
         Some("verify-join") => {
             return join::command(args, Some(host.ok_or(HOST_REQUIRED)?)).map_err(Into::into);
@@ -298,28 +309,7 @@ pub(super) fn command(
         out["next"] = json!("blocked");
         return Ok(Response::Json(out));
     }
-    let routes = run
-        .routing_policy_digest()
-        .map(|digest| {
-            let report = verified_preview(&state, digest, plan)?;
-            let mut routes = RouteTable::new();
-            for decision in report.decisions() {
-                if decision.intent() == PreviewIntent::Primary && decision.chain_index() == 0 {
-                    routes.insert(
-                        decision.task(),
-                        RouteBinding {
-                            intent: RouteIntent::Primary,
-                            chain_index: 0,
-                            provider: decision.provider().to_owned(),
-                            model: decision.model().to_owned(),
-                        },
-                    );
-                }
-            }
-            Ok::<_, Failure>(routes)
-        })
-        .transpose()?;
-    let wave = prepare_checkout(&snapshot, routes.as_ref()).map_err(dispatch_error)?;
+    let wave = prepare_worker(&snapshot, &state)?;
     let Some((task, spec, prompt)) = wave.tasks().next() else {
         out["next"] = json!("idle");
         out["state"] = json!(run.run_state());
@@ -334,30 +324,16 @@ pub(super) fn command(
         out["task"] = json!(task.id);
         return Ok(Response::Json(out));
     }
-    tree.check_ready(&repo, &task.reads, &task.writes, planning(task))
-        .map_err(|_| NOT_READY)?;
+    check_root(&tree, &repo, task)?;
     out["next"] = json!("dispatch");
-    out["task"] = json!(task.id);
-    out["session"] = json!(spec.id.as_str());
-    out["provider"] = json!(spec.model.provider_id);
-    out["model"] = json!(spec.model.id);
-    out["prompt"] = json!({"version":prompt.version,"bytes":prompt.bytes,"sha256":prompt.sha256});
-    out["boundary"] = json!("unverified");
+    describe_worker(&mut out, task, spec, prompt);
     if step {
         let host = host.ok_or(HOST_REQUIRED)?;
         let root = host
             .check_boundary(run.context(), task, spec, prompt)
-            .map_err(|_| {
-                Error(
-                    "normal.boundary_refused",
-                    "Effective host constraints are unproven.",
-                )
-            })?;
-        tree.check_ready(&root, &task.reads, &task.writes, planning(task))
-            .map_err(|_| NOT_READY)?;
-        if let Some(digest) = run.routing_policy_digest() {
-            verified_preview(&state, digest, plan)?;
-        }
+            .map_err(|_| BOUNDARY_REFUSED)?;
+        check_root(&tree, &root, task)?;
+        recheck_policy(&snapshot, &state)?;
         let report = wave
             .dispatch_observed(&mut runtime, host, writer)
             .map_err(dispatch_error)?;
@@ -366,4 +342,54 @@ pub(super) fn command(
         out["submitted"] = json!(report.reserved.len());
     }
     Ok(Response::Json(out))
+}
+
+fn check_root(tree: &Worktree, root: &std::path::Path, task: &Task) -> Result<(), Error> {
+    tree.check_ready(root, &task.reads, &task.writes, planning(task))
+        .map_err(|_| NOT_READY)
+}
+
+fn describe_worker(
+    out: &mut serde_json::Value,
+    task: &Task,
+    spec: &SessionSpec,
+    prompt: &PromptMetadata,
+) {
+    out["task"] = json!(task.id);
+    out["session"] = json!(spec.id.as_str());
+    out["provider"] = json!(spec.model.provider_id);
+    out["model"] = json!(spec.model.id);
+    out["prompt"] = json!({"version":prompt.version,"bytes":prompt.bytes,"sha256":prompt.sha256});
+    out["boundary"] = json!("unverified");
+}
+
+fn recheck_policy(snapshot: &Snapshot, state: &str) -> Result<(), Failure> {
+    let run = snapshot.run();
+    if let Some(digest) = run.routing_policy_digest() {
+        verified_preview(state, digest, run.validated_plan())?;
+    }
+    Ok(())
+}
+
+fn prepare_worker<'a>(snapshot: &'a Snapshot, state: &str) -> Result<PreparedWave<'a>, Failure> {
+    let run = snapshot.run();
+    let Some(digest) = run.routing_policy_digest() else {
+        return Ok(prepare_checkout(snapshot, None).map_err(dispatch_error)?);
+    };
+    let report = verified_preview(state, digest, run.validated_plan())?;
+    let mut routes = RouteTable::new();
+    for decision in report.decisions() {
+        if decision.intent() == PreviewIntent::Primary && decision.chain_index() == 0 {
+            routes.insert(
+                decision.task(),
+                RouteBinding {
+                    intent: RouteIntent::Primary,
+                    chain_index: 0,
+                    provider: decision.provider().to_owned(),
+                    model: decision.model().to_owned(),
+                },
+            );
+        }
+    }
+    Ok(prepare_checkout(snapshot, Some(&routes)).map_err(dispatch_error)?)
 }

@@ -55,6 +55,9 @@ The prompt branch and [release gates](ACCEPTANCE_CRITERIA.md) are separate.
    competing reports, HEAD changes, self-review and explicit, bounded rechecks.
    Two consecutive tasks on the same checkout inherit the last verified
    commit. Rollback stops before launch and a sibling history fails review.
+   [Grouped dispatch](README.md#start-independent-runs-together) checks every
+   run before starting the first worker. Losing an acknowledgment midway
+   leaves individual recovery records and blocks resubmission of the group.
    [Join inspection](README.md#check-a-merge-from-independent-runs) checks
    distinct input journals, scopes, exact parents and combined delta.
    The trusted driver gate additionally requires merge-specific joint
@@ -63,10 +66,11 @@ The prompt branch and [release gates](ACCEPTANCE_CRITERIA.md) are separate.
    reconciled completion and interruption after runtime reopen, each with
    one dispatch. Only the completed turn had a matching assistant message.
    Deleting an idle session and stopping the service produced distinct
-   operator reasons without rewriting the checkpoint. Upstream identity
-   and costs are unknown.
+   operator reasons without rewriting the checkpoint. Two separate worktrees
+   showed overlapping busy sessions, then one completed attempt per ledger.
+   Upstream identity and costs are unknown.
 3. **Next:** establish effective permissions and evidence provenance for a
-   native driver. Exercise mid-turn server loss and concurrent workers separately.
+   native driver. Exercise mid-turn server loss and scoped concurrent writes.
    The standalone CLI refuses to self-authorize either dispatch or verification.
 4. Apply the [normal-mode comparison](BENCHMARK_PLAN.md#normal-mode-decision)
    before optimizing Hermes or building a dashboard around the event stream.

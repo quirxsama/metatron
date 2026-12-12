@@ -1023,7 +1023,7 @@ impl Routing {
             .arg("--source")
             .arg(&repo.source)
             .arg("--run-id")
-            .arg("entry-run");
+            .arg(repo.run_id);
         cmd
     }
 }
@@ -1499,23 +1499,217 @@ mod normal {
         assert_eq!(strings(&repo.source, &["rev-parse", "HEAD"]), repo.baseline);
     }
 
+    pub(super) fn sibling(left: &Repo) -> Repo {
+        let scratch = tempfile::tempdir().unwrap();
+        let right = Repo {
+            run_id: "second-run",
+            source: left.source.clone(),
+            baseline: left.baseline.clone(),
+            metadata: left.metadata.clone(),
+            assigned: scratch.path().join("second"),
+            plan: scratch.path().join("right.json"),
+            state: scratch.path().join("right-state"),
+            _scratch: scratch,
+        };
+        Repo::add_linked(&right.source, &right.assigned, &right.baseline);
+        private(&right.state);
+        right
+    }
+
+    struct Pair<'a> {
+        left: Driver<'a>,
+        right: Driver<'a>,
+        dirty_first: bool,
+    }
+
+    impl Pair<'_> {
+        fn command(&self, action: &str) -> Command {
+            let mut cmd = cli();
+            cmd.args(["normal", action, "--source"])
+                .arg(&self.left.repo.source)
+                .arg("--baseline")
+                .arg(&self.left.repo.baseline);
+            for repo in [self.left.repo, self.right.repo] {
+                cmd.args(["--input", repo.run_id])
+                    .arg(&repo.assigned)
+                    .arg(&repo.state);
+            }
+            cmd
+        }
+
+        fn submit(&self) -> ExitCode {
+            run_with_host(
+                self.command("dispatch-wave")
+                    .get_args()
+                    .map(OsStr::to_owned),
+                self,
+            )
+        }
+    }
+
+    impl NormalHost for Pair<'_> {
+        fn check_boundary(
+            &self,
+            context: &RunContext,
+            task: &Task,
+            spec: &SessionSpec,
+            prompt: &PromptMetadata,
+        ) -> Result<PathBuf, BoundaryRefusal> {
+            if context.run_id == self.left.repo.run_id {
+                self.left.check_boundary(context, task, spec, prompt)
+            } else {
+                assert_eq!(context.run_id, self.right.repo.run_id);
+                if self.dirty_first {
+                    fs::write(self.left.repo.assigned.join("unexpected"), "changed").unwrap();
+                }
+                self.right.check_boundary(context, task, spec, prompt)
+            }
+        }
+    }
+
+    impl Host for Pair<'_> {
+        fn create_session(&self, spec: &SessionSpec) -> Result<SessionState, HostError> {
+            assert!(
+                self.right.checked.borrow().is_some(),
+                "all boundaries before the first create"
+            );
+            if Path::new(&spec.directory) == self.left.repo.assigned {
+                self.left.create_session(spec)
+            } else {
+                self.right.create_session(spec)
+            }
+        }
+        fn set_model(&self, _: &SessionId, _: &ModelRef) -> Result<(), HostError> {
+            panic!()
+        }
+        fn prompt(&self, session: &SessionId, prompt: &Prompt) -> Result<Admission, HostError> {
+            if self.left.checked.borrow().as_ref().unwrap().0.id == *session {
+                self.left.prompt(session, prompt)
+            } else {
+                self.right.prompt(session, prompt)
+            }
+        }
+        fn state(&self, _: &SessionId) -> Result<SessionState, HostError> {
+            panic!("a wave must not wait on the first worker or replay existing sessions")
+        }
+    }
+
+    fn pair<'a>(left: &'a Repo, right: &'a Repo, conflict: bool) -> Pair<'a> {
+        for (repo, path) in [(left, "tracked.txt"), (right, "other.txt")] {
+            let mut plan: Value = serde_json::from_str(PLAN).unwrap();
+            plan["tasks"][0]["writes"] = json!([path]);
+            if conflict && repo.run_id == right.run_id {
+                plan["tasks"][0]["reads"] = json!(["tracked.txt"]);
+            }
+            fs::write(&repo.plan, plan.to_string()).unwrap();
+            success(output(&mut repo.run("init")));
+        }
+        Pair {
+            left: Driver::new(left),
+            right: Driver::new(right),
+            dirty_first: false,
+        }
+    }
+
+    #[test]
+    fn wave_checks_all_roots_before_launch_and_never_resubmits_a_partially_started_pair() {
+        let left = Repo::new("sha256");
+        let right = sibling(&left);
+        let mut drivers = pair(&left, &right, false);
+        let before = (tree(&left.state), tree(&right.state));
+        let preview = success(output(&mut drivers.command("wave")));
+        assert_eq!(preview["workers"].as_array().unwrap().len(), 2);
+        assert_ne!(
+            preview["workers"][0]["session"],
+            preview["workers"][1]["session"]
+        );
+        refusal(
+            output(&mut drivers.command("dispatch-wave")),
+            1,
+            "normal.host_required",
+        );
+        drivers.right.root = None;
+        assert_eq!(drivers.submit(), ExitCode::FAILURE);
+        drivers.right.root = Some(right.assigned.clone());
+        drivers.dirty_first = true;
+        assert_eq!(drivers.submit(), ExitCode::FAILURE);
+        fs::remove_file(left.assigned.join("unexpected")).unwrap();
+        assert_eq!((tree(&left.state), tree(&right.state)), before);
+        assert_eq!(drivers.left.creates.get(), 0);
+        drivers.dirty_first = false;
+        drivers.right.lose_ack = true;
+        assert_eq!(drivers.submit(), ExitCode::FAILURE);
+        assert_eq!(drivers.submit(), ExitCode::FAILURE);
+        for driver in [&drivers.left, &drivers.right] {
+            assert_eq!((driver.creates.get(), driver.prompts.get()), (1, 1));
+            assert_eq!(
+                success(output(&mut driver.repo.normal("preview")))["next"],
+                "reconcile"
+            );
+        }
+    }
+
+    #[test]
+    fn losing_the_second_archive_during_preflight_leaves_both_workers_unreserved() {
+        let left = Repo::new("sha1");
+        let right = sibling(&left);
+        let mut drivers = pair(&left, &right, false);
+        let routing = Routing::new();
+        fs::copy(&right.plan, &routing.plan).unwrap();
+        let mut preset = routing_preset();
+        preset["spend"]["max_dispatches"] = json!(1);
+        fs::write(&routing.preset, preset.to_string()).unwrap();
+        let (policy, _) = routing.compiled("second.json", None);
+        success(output(
+            routing
+                .run_command("activate", &right)
+                .arg("--policy")
+                .arg(policy),
+        ));
+        let preview = success(output(&mut drivers.command("wave")));
+        assert_eq!(preview["workers"][1]["model"], "host-m-a");
+        let checkpoints =
+            || [&left, &right].map(|repo| fs::read(repo.state.join("checkpoint.json")).unwrap());
+        let before = checkpoints();
+        drivers.right.remove_policy = true;
+        assert_eq!(drivers.submit(), ExitCode::from(3));
+        assert_eq!(checkpoints(), before);
+        assert_eq!(
+            (drivers.left.creates.get(), drivers.right.creates.get()),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn wave_requires_disjoint_access_and_submits_without_waiting_for_completion() {
+        for conflict in [true, false] {
+            let left = Repo::new("sha1");
+            let right = sibling(&left);
+            let drivers = pair(&left, &right, conflict);
+            if conflict {
+                refusal(
+                    output(&mut drivers.command("wave")),
+                    1,
+                    "normal.wave_conflict",
+                );
+                assert_eq!(drivers.submit(), ExitCode::FAILURE);
+                assert!(drivers.left.checked.borrow().is_none());
+                assert!(drivers.right.checked.borrow().is_none());
+            } else {
+                assert_eq!(drivers.submit(), ExitCode::SUCCESS);
+                assert_eq!(
+                    (drivers.left.prompts.get(), drivers.right.prompts.get()),
+                    (1, 1)
+                );
+            }
+        }
+    }
+
     #[test]
     fn joined_checkout_must_exactly_combine_both_independently_verified_tips() {
         for format in ["sha1", "sha256"] {
             let left = Repo::new(format);
-            let scratch = tempfile::tempdir().unwrap();
-            let right = Repo {
-                run_id: "second-run",
-                source: left.source.clone(),
-                baseline: left.baseline.clone(),
-                metadata: left.metadata.clone(),
-                assigned: scratch.path().join("second"),
-                plan: scratch.path().join("right.json"),
-                state: scratch.path().join("right-state"),
-                _scratch: scratch,
-            };
-            Repo::add_linked(&right.source, &right.assigned, &right.baseline);
-            private(&right.state);
+            let right = sibling(&left);
             let joined = right._scratch.path().join("joined");
             Repo::add_linked(&left.source, &joined, &left.baseline);
             let command = |action: &str| {

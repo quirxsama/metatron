@@ -1,4 +1,4 @@
-"""Opt-in, single-prompt OpenCode 2.5.0 ledger probe. No model fallback."""
+"""Opt-in OpenCode 2.5.0 ledger probes. No model fallback."""
 
 import argparse
 import base64
@@ -104,6 +104,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--allow-paid-turn", choices=[MODEL], help="Submit one prompt (default: check readiness only).")
+    mode.add_argument("--allow-paid-pair", choices=[MODEL], help="Submit one prompt in each of two linked worktrees.")
     mode.add_argument("--session-loss", action="store_true", help="Delete an idle session and stop its service without prompting.")
     parser.add_argument("--interrupt", action="store_true", help="Reopen while busy, interrupt and reconcile the same attempt.")
     args = parser.parse_args()
@@ -117,6 +118,7 @@ def main():
         env = dict(os.environ, TMPDIR=root, METATRON_LIVE_PORT=str(port),
                    OPENCODE_SERVER_PASSWORD=password)
         env.pop("METATRON_LIVE_MODEL", None)
+        env.pop("METATRON_LIVE_PAIR", None)
         env.pop("OPENCODE_CONFIG_CONTENT", None)
         Path(root, "opencode.json").write_text(json.dumps(CONFIG), encoding="utf-8")
         with subprocess.Popen(
@@ -128,6 +130,11 @@ def main():
                 wait_ready(server, port, password)
                 if args.session_loss:
                     check_ledger(server, root, env, "live::session_loss")
+                    return
+                if args.allow_paid_pair:
+                    env["METATRON_LIVE_MODEL"] = MODEL
+                    env["METATRON_LIVE_PAIR"] = MODEL
+                    check_ledger(server, root, env, "live::overlapping_workers")
                     return
                 if not args.allow_paid_turn:
                     print(f"{MODEL} and build agent ready. No prompt submitted.")

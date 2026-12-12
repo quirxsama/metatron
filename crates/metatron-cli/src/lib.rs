@@ -55,7 +55,8 @@ const USAGE: Error = Error(
      [--intent primary|fallback|escalation] [--index N] with the same run flags, or \
      routing status --run-dir DIR --source SOURCE --baseline FULL_OID --repo ASSIGNED \
      --run-id ID. \
-     For normal join|verify-join use --source SOURCE --baseline FULL_OID --repo JOINED and 2..10 --input RUN_ID ASSIGNED PRIVATE_DIR groups. \
+     For normal wave|dispatch-wave use --source SOURCE --baseline FULL_OID and 2..10 --input RUN_ID ASSIGNED PRIVATE_DIR groups. \
+     For normal join|verify-join add --repo JOINED to the wave arguments. \
      Init, status, tui and other normal actions require --source SOURCE --baseline FULL_OID \
      --repo ASSIGNED --state PRIVATE_DIR --run-id ID.",
 );
@@ -91,8 +92,8 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 }
 
 /// Execute with a trusted driver supplied by the embedding binary, never by
-/// plan data or a command-line switch. Only `normal step`, `normal recheck`
-/// and `normal verify-join` can call this host.
+/// plan data or a command-line switch. Only `normal step`, `normal dispatch-wave`,
+/// `normal recheck` and `normal verify-join` can call this host.
 pub fn run_with_host(args: impl IntoIterator<Item = OsString>, host: &dyn NormalHost) -> ExitCode {
     invoke(args.into_iter(), Some(host), None)
 }

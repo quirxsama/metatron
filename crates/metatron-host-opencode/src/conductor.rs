@@ -1077,13 +1077,9 @@ impl PreparedWave<'_> {
         self.dispatch_observed(runtime, host, None)
     }
 
-    /// Dispatch the prepared checkout with optional observation-only telemetry.
-    pub fn dispatch_observed(
-        self,
-        runtime: &mut Runtime,
-        host: &dyn Host,
-        mut telemetry: Option<&mut TelemetryWriter>,
-    ) -> Result<WaveReport, DispatchError> {
+    /// Check for drift during a multi-checkout preflight without reserving.
+    /// Submission repeats this check and uses the captured revision for CAS.
+    pub fn check_current(&self, runtime: &Runtime) -> Result<(), DispatchError> {
         let current = runtime
             .snapshot()
             .map_err(|error| DispatchError::Snapshot { error })?;
@@ -1096,6 +1092,17 @@ impl PreparedWave<'_> {
         {
             return Err(DispatchError::PlanMismatch);
         }
+        Ok(())
+    }
+
+    /// Dispatch the prepared checkout with optional observation-only telemetry.
+    pub fn dispatch_observed(
+        self,
+        runtime: &mut Runtime,
+        host: &dyn Host,
+        mut telemetry: Option<&mut TelemetryWriter>,
+    ) -> Result<WaveReport, DispatchError> {
+        self.check_current(runtime)?;
         let result = self.submit(runtime, host, telemetry.as_deref_mut());
         finish_wave(runtime, telemetry, result)
     }
