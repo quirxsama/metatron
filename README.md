@@ -9,6 +9,9 @@ Rust workspace (`4.1.0`, source install on Linux) and the **4.0.0 portable
 skill** with its Python helper. The portable install does not install or require the
 Rust binaries.
 
+For a fresh multi-file static project, see the [Community team driver](docs/team.md).
+It includes a zero-call preview, separate OpenCode sessions, and a checked Git merge.
+
 ## Community 4.0: operator-led Linux workflow
 
 The `metatron-cli` crate ships in this workspace. The commands below install the CLI
