@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96">
+  <title>Sable Hollow National Park emblem</title>
+  <circle cx="48" cy="48" r="45" fill="#f6eddc" stroke="#173f35" stroke-width="2"/>
+  <circle cx="48" cy="38" r="11" fill="#d9a05b"/>
+  <path d="M8 66 L27 43 L39 57 L54 33 L71 61 L88 66 Z" fill="#3f6658"/>
+  <path d="M8 66 L27 43 L39 57 L54 33 L71 61 L88 66" fill="none" stroke="#173f35" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M8 75 C26 71 40 77 56 73 C70 70 82 72 88 75" fill="none" stroke="#173f35" stroke-width="1.5" opacity=".55"/>
+</svg>

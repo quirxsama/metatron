@@ -1,0 +1,134 @@
+{
+  "request_sha256": "9f148e6e50bcbe1851b181cc8a395def974e0dbf89958ffda817363c7fcf762e",
+  "control": {
+    "delivered": false,
+    "elapsed_s": 438.4638313249998,
+    "artifacts_s": null,
+    "requests": 4,
+    "resolved_matches": 3,
+    "lead_prompt_sha256": "6fef9624fff5973362ae93e8b5749bd57995ad0d2506298d34cbf6da2373da90",
+    "tokens": {
+      "input": null,
+      "output": null,
+      "reasoning": null,
+      "cache_read": null,
+      "cache_write": null
+    },
+    "prompt_bytes": 183658,
+    "sizes": {},
+    "worker_request_overlap_s": null,
+    "served_model": null,
+    "cost": null,
+    "turns": [
+      {
+        "role": "lead",
+        "start_s": 1.4677732609998202,
+        "end_s": 17.079226032998122,
+        "tokens": {
+          "input": 15048,
+          "output": 547,
+          "reasoning": 890,
+          "cache_read": 256,
+          "cache_write": 0
+        }
+      },
+      {
+        "role": "index.html",
+        "start_s": 17.139160257000185,
+        "end_s": null,
+        "tokens": null
+      },
+      {
+        "role": "style.css",
+        "start_s": 17.537578434999887,
+        "end_s": 241.45853959300075,
+        "tokens": {
+          "input": 14625,
+          "output": 6638,
+          "reasoning": 26439,
+          "cache_read": 1280,
+          "cache_write": 0
+        }
+      },
+      {
+        "role": "app.js",
+        "start_s": 17.923996442998032,
+        "end_s": 426.87442683300105,
+        "tokens": {
+          "input": 15649,
+          "output": 4497,
+          "reasoning": 51299,
+          "cache_read": 256,
+          "cache_write": 0
+        }
+      }
+    ]
+  },
+  "community": {
+    "delivered": false,
+    "elapsed_s": 439.75764258100025,
+    "artifacts_s": null,
+    "requests": 4,
+    "resolved_matches": 3,
+    "lead_prompt_sha256": "6fef9624fff5973362ae93e8b5749bd57995ad0d2506298d34cbf6da2373da90",
+    "tokens": {
+      "input": null,
+      "output": null,
+      "reasoning": null,
+      "cache_read": null,
+      "cache_write": null
+    },
+    "prompt_bytes": 196940,
+    "sizes": {},
+    "worker_request_overlap_s": null,
+    "served_model": null,
+    "cost": null,
+    "turns": [
+      {
+        "role": "lead",
+        "start_s": 3.0418407840006694,
+        "end_s": 18.219613596000272,
+        "tokens": {
+          "input": 15048,
+          "output": 527,
+          "reasoning": 983,
+          "cache_read": 256,
+          "cache_write": 0
+        }
+      },
+      {
+        "role": "index.html",
+        "start_s": 19.500113849000627,
+        "end_s": 129.00574835800217,
+        "tokens": {
+          "input": 15567,
+          "output": 2411,
+          "reasoning": 12476,
+          "cache_read": 1280,
+          "cache_write": 0
+        }
+      },
+      {
+        "role": "style.css",
+        "start_s": 19.590557919000275,
+        "end_s": null,
+        "tokens": null
+      },
+      {
+        "role": "app.js",
+        "start_s": 19.681431775003148,
+        "end_s": 258.50620597000307,
+        "tokens": {
+          "input": 15567,
+          "output": 5589,
+          "reasoning": 29384,
+          "cache_read": 1280,
+          "cache_write": 0
+        }
+      }
+    ]
+  },
+  "paired_delivery": false,
+  "community_change_percent": {},
+  "pairs": 1
+}

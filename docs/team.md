@@ -26,6 +26,10 @@ python3 scripts/team.py labels.txt labels-run --files north.txt south.txt \
   --allow-paid opencode-go/deepseek-v4.1-flash
 ```
 
+The default deadline is 420 seconds per wait group. `--turn-timeout 1200`
+allows longer generation and reviews, not a total run or spend limit.
+See the [paired site trial](../benchmarks/site-team/REPORT.md).
+
 For a real project replace the brief, names and check. `--starter DIR` copies
 flat UTF-8 files as immutable input. Only simple names ending in `.html`,
 `.css`, `.js`, `.json`, `.md`, `.txt` or `.svg` are supported. Keep the brief

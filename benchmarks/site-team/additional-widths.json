@@ -1,0 +1,984 @@
+{
+  "control": {
+    "counts": {
+      "passed": 56,
+      "failed": 1,
+      "skipped": 3
+    },
+    "checks": [
+      {
+        "viewport": "mobile",
+        "name": "navigation",
+        "status": "passed",
+        "weight": 10,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "screenshot_dimensions",
+        "status": "passed",
+        "weight": 2,
+        "hard": true,
+        "detail": "320x844, expected 320x844"
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: initial grid",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": "12 cards: 12 of 12 trails"
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: safety",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: empty state",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: easy",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": "3 cards: 3 of 12 trails"
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: hard",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": "4 cards: 4 of 12 trails"
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: filter restoration",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": "4 cards: 4 of 12 trails"
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: accessible trails",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": "2 cards: 2 of 12 trails"
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: distance order",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: modal",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: return focus",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: planner handoff",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: invalid party",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: saved",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: restored",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: cleared",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "http_root",
+        "status": "passed",
+        "weight": 10,
+        "hard": true,
+        "detail": "status 200, content-type text/html"
+      },
+      {
+        "viewport": "mobile",
+        "name": "content_present",
+        "status": "passed",
+        "weight": 12,
+        "hard": true,
+        "detail": "visible text 5077 chars, 2 images, 32 interactive elements"
+      },
+      {
+        "viewport": "mobile",
+        "name": "no_uncaught_exceptions",
+        "status": "passed",
+        "weight": 10,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "no_horizontal_overflow",
+        "status": "passed",
+        "weight": 12,
+        "hard": false,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "above_fold_content",
+        "status": "passed",
+        "weight": 8,
+        "hard": false,
+        "detail": "first screen: 370 text chars, 2 images"
+      },
+      {
+        "viewport": "mobile",
+        "name": "interactive_elements",
+        "status": "passed",
+        "weight": 4,
+        "hard": false,
+        "detail": "32 visible interactive elements"
+      },
+      {
+        "viewport": "mobile",
+        "name": "asset_integrity",
+        "status": "passed",
+        "weight": 8,
+        "hard": false,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "no_external_requests",
+        "status": "passed",
+        "weight": 10,
+        "hard": false,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "console_clean",
+        "status": "passed",
+        "weight": 6,
+        "hard": false,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "title_present",
+        "status": "passed",
+        "weight": 2,
+        "hard": false,
+        "detail": "Sable Hollow National Park \u00b7 Field Guide"
+      },
+      {
+        "viewport": "mobile",
+        "name": "viewport_meta",
+        "status": "passed",
+        "weight": 4,
+        "hard": false,
+        "detail": "width=device-width, initial-scale=1"
+      },
+      {
+        "viewport": "mobile",
+        "name": "mobile_layout_width",
+        "status": "passed",
+        "weight": 4,
+        "hard": false,
+        "detail": "layout viewport 320px, expected 320px"
+      },
+      {
+        "viewport": "mobile",
+        "name": "tap_targets",
+        "status": "failed",
+        "weight": 6,
+        "hard": false,
+        "detail": "1/30 under 24x24: input#filter-accessible 20x20"
+      },
+      {
+        "viewport": "desktop",
+        "name": "navigation",
+        "status": "passed",
+        "weight": 10,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "screenshot_dimensions",
+        "status": "passed",
+        "weight": 2,
+        "hard": true,
+        "detail": "1440x900, expected 1440x900"
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: initial grid",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": "12 cards: 12 of 12 trails"
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: safety",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: empty state",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: easy",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": "3 cards: 3 of 12 trails"
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: hard",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": "4 cards: 4 of 12 trails"
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: filter restoration",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": "4 cards: 4 of 12 trails"
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: accessible trails",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": "2 cards: 2 of 12 trails"
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: distance order",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: modal",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: return focus",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: planner handoff",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: invalid party",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: saved",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: restored",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: cleared",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "http_root",
+        "status": "passed",
+        "weight": 10,
+        "hard": true,
+        "detail": "status 200, content-type text/html"
+      },
+      {
+        "viewport": "desktop",
+        "name": "content_present",
+        "status": "passed",
+        "weight": 12,
+        "hard": true,
+        "detail": "visible text 5077 chars, 2 images, 32 interactive elements"
+      },
+      {
+        "viewport": "desktop",
+        "name": "no_uncaught_exceptions",
+        "status": "passed",
+        "weight": 10,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "no_horizontal_overflow",
+        "status": "passed",
+        "weight": 12,
+        "hard": false,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "above_fold_content",
+        "status": "passed",
+        "weight": 8,
+        "hard": false,
+        "detail": "first screen: 329 text chars, 2 images"
+      },
+      {
+        "viewport": "desktop",
+        "name": "interactive_elements",
+        "status": "passed",
+        "weight": 4,
+        "hard": false,
+        "detail": "32 visible interactive elements"
+      },
+      {
+        "viewport": "desktop",
+        "name": "asset_integrity",
+        "status": "passed",
+        "weight": 8,
+        "hard": false,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "no_external_requests",
+        "status": "passed",
+        "weight": 10,
+        "hard": false,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "console_clean",
+        "status": "passed",
+        "weight": 6,
+        "hard": false,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "title_present",
+        "status": "passed",
+        "weight": 2,
+        "hard": false,
+        "detail": "Sable Hollow National Park \u00b7 Field Guide"
+      },
+      {
+        "viewport": "desktop",
+        "name": "viewport_meta",
+        "status": "skipped",
+        "weight": 4,
+        "hard": false,
+        "detail": "mobile-only check"
+      },
+      {
+        "viewport": "desktop",
+        "name": "mobile_layout_width",
+        "status": "skipped",
+        "weight": 4,
+        "hard": false,
+        "detail": "mobile-only check"
+      },
+      {
+        "viewport": "desktop",
+        "name": "tap_targets",
+        "status": "skipped",
+        "weight": 6,
+        "hard": false,
+        "detail": "mobile-only check"
+      }
+    ],
+    "hardFailures": [],
+    "ok": true
+  },
+  "community": {
+    "counts": {
+      "passed": 57,
+      "failed": 0,
+      "skipped": 3
+    },
+    "checks": [
+      {
+        "viewport": "mobile",
+        "name": "navigation",
+        "status": "passed",
+        "weight": 10,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "screenshot_dimensions",
+        "status": "passed",
+        "weight": 2,
+        "hard": true,
+        "detail": "320x844, expected 320x844"
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: initial grid",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": "12 cards: 12 of 12 trails"
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: safety",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: empty state",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: easy",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": "3 cards: 3 of 12 trails"
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: hard",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": "4 cards: 4 of 12 trails"
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: filter restoration",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": "4 cards: 4 of 12 trails"
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: accessible trails",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": "2 cards: 2 of 12 trails"
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: distance order",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: modal",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: return focus",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: planner handoff",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: invalid party",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: saved",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: restored",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "assert: cleared",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "http_root",
+        "status": "passed",
+        "weight": 10,
+        "hard": true,
+        "detail": "status 200, content-type text/html"
+      },
+      {
+        "viewport": "mobile",
+        "name": "content_present",
+        "status": "passed",
+        "weight": 12,
+        "hard": true,
+        "detail": "visible text 5045 chars, 2 images, 32 interactive elements"
+      },
+      {
+        "viewport": "mobile",
+        "name": "no_uncaught_exceptions",
+        "status": "passed",
+        "weight": 10,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "no_horizontal_overflow",
+        "status": "passed",
+        "weight": 12,
+        "hard": false,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "above_fold_content",
+        "status": "passed",
+        "weight": 8,
+        "hard": false,
+        "detail": "first screen: 318 text chars, 2 images"
+      },
+      {
+        "viewport": "mobile",
+        "name": "interactive_elements",
+        "status": "passed",
+        "weight": 4,
+        "hard": false,
+        "detail": "32 visible interactive elements"
+      },
+      {
+        "viewport": "mobile",
+        "name": "asset_integrity",
+        "status": "passed",
+        "weight": 8,
+        "hard": false,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "no_external_requests",
+        "status": "passed",
+        "weight": 10,
+        "hard": false,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "console_clean",
+        "status": "passed",
+        "weight": 6,
+        "hard": false,
+        "detail": ""
+      },
+      {
+        "viewport": "mobile",
+        "name": "title_present",
+        "status": "passed",
+        "weight": 2,
+        "hard": false,
+        "detail": "Sable Hollow National Park \u00b7 Field Guide"
+      },
+      {
+        "viewport": "mobile",
+        "name": "viewport_meta",
+        "status": "passed",
+        "weight": 4,
+        "hard": false,
+        "detail": "width=device-width, initial-scale=1"
+      },
+      {
+        "viewport": "mobile",
+        "name": "mobile_layout_width",
+        "status": "passed",
+        "weight": 4,
+        "hard": false,
+        "detail": "layout viewport 320px, expected 320px"
+      },
+      {
+        "viewport": "mobile",
+        "name": "tap_targets",
+        "status": "passed",
+        "weight": 6,
+        "hard": false,
+        "detail": "30 targets measured"
+      },
+      {
+        "viewport": "desktop",
+        "name": "navigation",
+        "status": "passed",
+        "weight": 10,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "screenshot_dimensions",
+        "status": "passed",
+        "weight": 2,
+        "hard": true,
+        "detail": "1440x900, expected 1440x900"
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: initial grid",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": "12 cards: 12 of 12 trails"
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: safety",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: empty state",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: easy",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": "3 cards: 3 of 12 trails"
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: hard",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": "4 cards: 4 of 12 trails"
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: filter restoration",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": "4 cards: 4 of 12 trails"
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: accessible trails",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": "2 cards: 2 of 12 trails"
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: distance order",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: modal",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: return focus",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: planner handoff",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: invalid party",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: saved",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: restored",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "assert: cleared",
+        "status": "passed",
+        "weight": 3,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "http_root",
+        "status": "passed",
+        "weight": 10,
+        "hard": true,
+        "detail": "status 200, content-type text/html"
+      },
+      {
+        "viewport": "desktop",
+        "name": "content_present",
+        "status": "passed",
+        "weight": 12,
+        "hard": true,
+        "detail": "visible text 5045 chars, 2 images, 32 interactive elements"
+      },
+      {
+        "viewport": "desktop",
+        "name": "no_uncaught_exceptions",
+        "status": "passed",
+        "weight": 10,
+        "hard": true,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "no_horizontal_overflow",
+        "status": "passed",
+        "weight": 12,
+        "hard": false,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "above_fold_content",
+        "status": "passed",
+        "weight": 8,
+        "hard": false,
+        "detail": "first screen: 318 text chars, 2 images"
+      },
+      {
+        "viewport": "desktop",
+        "name": "interactive_elements",
+        "status": "passed",
+        "weight": 4,
+        "hard": false,
+        "detail": "32 visible interactive elements"
+      },
+      {
+        "viewport": "desktop",
+        "name": "asset_integrity",
+        "status": "passed",
+        "weight": 8,
+        "hard": false,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "no_external_requests",
+        "status": "passed",
+        "weight": 10,
+        "hard": false,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "console_clean",
+        "status": "passed",
+        "weight": 6,
+        "hard": false,
+        "detail": ""
+      },
+      {
+        "viewport": "desktop",
+        "name": "title_present",
+        "status": "passed",
+        "weight": 2,
+        "hard": false,
+        "detail": "Sable Hollow National Park \u00b7 Field Guide"
+      },
+      {
+        "viewport": "desktop",
+        "name": "viewport_meta",
+        "status": "skipped",
+        "weight": 4,
+        "hard": false,
+        "detail": "mobile-only check"
+      },
+      {
+        "viewport": "desktop",
+        "name": "mobile_layout_width",
+        "status": "skipped",
+        "weight": 4,
+        "hard": false,
+        "detail": "mobile-only check"
+      },
+      {
+        "viewport": "desktop",
+        "name": "tap_targets",
+        "status": "skipped",
+        "weight": 6,
+        "hard": false,
+        "detail": "mobile-only check"
+      }
+    ],
+    "hardFailures": [],
+    "ok": true
+  }
+}

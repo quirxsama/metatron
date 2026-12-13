@@ -1,0 +1,5 @@
+#!/bin/sh
+# Entry point for the site-team browser acceptance harness.
+set -eu
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec node "$here/browser.mjs" "$@"

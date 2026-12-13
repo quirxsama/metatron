@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 640" width="1200" height="640" preserveAspectRatio="xMidYMid slice">
+  <title>Layered ridgelines above a pine hollow at dusk</title>
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f8f1e3"/>
+      <stop offset=".58" stop-color="#efe1c8"/>
+      <stop offset="1" stop-color="#e4d0b0"/>
+    </linearGradient>
+    <linearGradient id="mist" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f8f1e3" stop-opacity="0"/>
+      <stop offset=".5" stop-color="#f8f1e3" stop-opacity=".7"/>
+      <stop offset="1" stop-color="#f8f1e3" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="640" fill="url(#sky)"/>
+  <circle cx="892" cy="166" r="96" fill="#d9a05b" opacity=".08"/>
+  <circle cx="892" cy="166" r="70" fill="#d9a05b" opacity=".55"/>
+  <path d="M0 318 C92 294 150 302 224 276 C306 246 352 288 428 294 C514 300 558 254 646 254 C736 254 780 298 858 292 C952 284 1002 238 1088 244 C1140 248 1170 260 1200 266 L1200 640 L0 640 Z" fill="#a2b39d"/>
+  <rect y="292" width="1200" height="96" fill="url(#mist)"/>
+  <path d="M0 392 C74 364 132 372 204 348 C292 318 344 356 420 364 C510 374 552 326 644 326 C736 326 784 372 864 366 C950 360 1000 314 1082 320 C1136 324 1170 338 1200 344 L1200 640 L0 640 Z" fill="#728e7a"/>
+  <rect y="368" width="1200" height="86" fill="url(#mist)" opacity=".7"/>
+  <path d="M0 470 C86 438 148 450 226 424 C306 398 356 434 436 444 C528 456 570 408 660 408 C752 408 800 452 880 446 C964 440 1014 398 1094 404 C1144 408 1174 420 1200 426 L1200 640 L0 640 Z" fill="#41695b"/>
+  <path d="M0 558 C118 528 218 544 326 520 C448 494 548 522 664 506 C786 490 902 512 1018 498 C1110 487 1164 492 1200 500 L1200 640 L0 640 Z" fill="#1d463b"/>
+  <g stroke="#1d463b" stroke-width="3" stroke-linecap="round" opacity=".9">
+    <path d="M122 556 L122 510 M122 528 L110 538 M122 518 L134 528"/>
+    <path d="M158 566 L158 514 M158 536 L144 548 M158 526 L172 538"/>
+    <path d="M196 552 L196 516 M196 530 L186 538 M196 524 L206 532"/>
+    <path d="M1038 546 L1038 500 M1038 520 L1024 532 M1038 510 L1052 522"/>
+    <path d="M1078 558 L1078 508 M1078 530 L1064 542 M1078 520 L1092 532"/>
+  </g>
+  <g fill="none" stroke="#41695b" stroke-width="2.2" stroke-linecap="round" opacity=".5">
+    <path d="M286 148 q9 -7 18 0 q9 7 18 0"/>
+    <path d="M336 174 q7 -6 14 0 q7 6 14 0"/>
+    <path d="M374 136 q6 -5 12 0 q6 5 12 0"/>
+  </g>
+</svg>

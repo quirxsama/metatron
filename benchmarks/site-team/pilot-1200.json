@@ -1,0 +1,222 @@
+{
+  "request_sha256": "9f148e6e50bcbe1851b181cc8a395def974e0dbf89958ffda817363c7fcf762e",
+  "control": {
+    "delivered": false,
+    "elapsed_s": 822.6692583189979,
+    "artifacts_s": 570.3540017640007,
+    "requests": 6,
+    "resolved_matches": 6,
+    "lead_prompt_sha256": "6fef9624fff5973362ae93e8b5749bd57995ad0d2506298d34cbf6da2373da90",
+    "tokens": {
+      "input": 101603,
+      "output": 16385,
+      "reasoning": 170681,
+      "cache_read": 3584,
+      "cache_write": 0
+    },
+    "prompt_bytes": 304075,
+    "sizes": {},
+    "worker_request_overlap_s": 174.85520884200014,
+    "served_model": null,
+    "cost": null,
+    "turns": [
+      {
+        "role": "lead",
+        "start_s": 1.7225116320005327,
+        "end_s": 16.150056700000277,
+        "tokens": {
+          "input": 15050,
+          "output": 438,
+          "reasoning": 1489,
+          "cache_read": 256,
+          "cache_write": 0
+        }
+      },
+      {
+        "role": "index.html",
+        "start_s": 16.20901053000125,
+        "end_s": 191.86467822099803,
+        "tokens": {
+          "input": 15542,
+          "output": 2556,
+          "reasoning": 23039,
+          "cache_read": 256,
+          "cache_write": 0
+        }
+      },
+      {
+        "role": "style.css",
+        "start_s": 16.615413159997843,
+        "end_s": 307.97657270999844,
+        "tokens": {
+          "input": 15542,
+          "output": 7506,
+          "reasoning": 33789,
+          "cache_read": 256,
+          "cache_write": 0
+        }
+      },
+      {
+        "role": "app.js",
+        "start_s": 17.009469378997892,
+        "end_s": 570.353512245998,
+        "tokens": {
+          "input": 14518,
+          "output": 5809,
+          "reasoning": 77189,
+          "cache_read": 1280,
+          "cache_write": 0
+        }
+      },
+      {
+        "role": "review",
+        "start_s": 570.3638189439989,
+        "end_s": 808.5444852809997,
+        "tokens": {
+          "input": 17009,
+          "output": 36,
+          "reasoning": 33483,
+          "cache_read": 1280,
+          "cache_write": 0
+        }
+      },
+      {
+        "role": "review",
+        "start_s": 808.5653545550012,
+        "end_s": 822.6691864079985,
+        "tokens": {
+          "input": 23942,
+          "output": 40,
+          "reasoning": 1692,
+          "cache_read": 256,
+          "cache_write": 0
+        }
+      }
+    ]
+  },
+  "community": {
+    "delivered": true,
+    "elapsed_s": 1886.613234463999,
+    "artifacts_s": 341.64434106200133,
+    "requests": 8,
+    "resolved_matches": 8,
+    "lead_prompt_sha256": "6fef9624fff5973362ae93e8b5749bd57995ad0d2506298d34cbf6da2373da90",
+    "tokens": {
+      "input": 146635,
+      "output": 16605,
+      "reasoning": 329912,
+      "cache_read": 18048,
+      "cache_write": 0
+    },
+    "prompt_bytes": 485151,
+    "sizes": {
+      "index.html": 8749,
+      "style.css": 22116,
+      "app.js": 21685
+    },
+    "worker_request_overlap_s": 171.32923310299884,
+    "served_model": null,
+    "cost": null,
+    "turns": [
+      {
+        "role": "lead",
+        "start_s": 2.7297962680022465,
+        "end_s": 25.32374538300064,
+        "tokens": {
+          "input": 15051,
+          "output": 514,
+          "reasoning": 2136,
+          "cache_read": 256,
+          "cache_write": 0
+        }
+      },
+      {
+        "role": "index.html",
+        "start_s": 26.598925082002097,
+        "end_s": 198.10719705700103,
+        "tokens": {
+          "input": 16580,
+          "output": 2362,
+          "reasoning": 21146,
+          "cache_read": 256,
+          "cache_write": 0
+        }
+      },
+      {
+        "role": "style.css",
+        "start_s": 26.68745271700027,
+        "end_s": 341.61882506500115,
+        "tokens": {
+          "input": 16580,
+          "output": 8191,
+          "reasoning": 39589,
+          "cache_read": 256,
+          "cache_write": 0
+        }
+      },
+      {
+        "role": "app.js",
+        "start_s": 26.77796395400219,
+        "end_s": 314.9177518630022,
+        "tokens": {
+          "input": 16580,
+          "output": 5377,
+          "reasoning": 36298,
+          "cache_read": 256,
+          "cache_write": 0
+        }
+      },
+      {
+        "role": "review",
+        "start_s": 341.66421303099924,
+        "end_s": 535.219631068001,
+        "tokens": {
+          "input": 16783,
+          "output": 40,
+          "reasoning": 29649,
+          "cache_read": 1280,
+          "cache_write": 0
+        }
+      },
+      {
+        "role": "review",
+        "start_s": 535.2287995859988,
+        "end_s": 927.2396164429992,
+        "tokens": {
+          "input": 24400,
+          "output": 43,
+          "reasoning": 61168,
+          "cache_read": 256,
+          "cache_write": 0
+        }
+      },
+      {
+        "role": "review",
+        "start_s": 927.2484609810017,
+        "end_s": 1353.3525073359997,
+        "tokens": {
+          "input": 21803,
+          "output": 40,
+          "reasoning": 65501,
+          "cache_read": 256,
+          "cache_write": 0
+        }
+      },
+      {
+        "role": "review",
+        "start_s": 1364.4169392600015,
+        "end_s": 1885.3180408320004,
+        "tokens": {
+          "input": 18858,
+          "output": 38,
+          "reasoning": 74425,
+          "cache_read": 15232,
+          "cache_write": 0
+        }
+      }
+    ]
+  },
+  "paired_delivery": false,
+  "community_change_percent": {},
+  "pairs": 1
+}

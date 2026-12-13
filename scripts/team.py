@@ -69,6 +69,8 @@ def assignment(name):
 
 
 class Team:
+    turn_timeout = 420
+
     def __init__(self, root, brief, files, starter, binaries, check):
         require(2 <= len(files) <= 10 and len(set(files)) == len(files), "Need 2..10 distinct files")
         require(len(brief.encode()) <= 32768 and brief.strip(), "Invalid brief")
@@ -152,7 +154,7 @@ class Team:
 
     def wait(self, sessions):
         pending = set(sessions)
-        deadline = time.monotonic() + 420
+        deadline = time.monotonic() + self.turn_timeout
         while pending:
             require(time.monotonic() < deadline, "Turn deadline exceeded")
             for s in list(pending):
@@ -295,6 +297,7 @@ def main():
     parser.add_argument("--bin", type=Path, default=Path(__file__).resolve().parents[1] / "target/release")
     parser.add_argument("--check", type=Path, required=True, help="Trusted executable; receives joined path")
     parser.add_argument("--allow-paid", choices=[MODEL])
+    parser.add_argument("--turn-timeout", type=int, choices=(420, 1200), default=420)
     args = parser.parse_args()
     os.umask(0o077)
     starter = {}
@@ -306,6 +309,7 @@ def main():
     require(os.access(check, os.X_OK), "Check must be executable")
     team = Team(args.output.absolute(), args.brief.read_text(encoding="utf8"),
                 args.files, starter, args.bin.resolve(), check)
+    team.turn_timeout = args.turn_timeout
     if not args.allow_paid:
         print(json.dumps(team.setup()))
         return
