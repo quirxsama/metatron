@@ -1,0 +1,323 @@
+{
+  "request_sha256": "9f148e6e50bcbe1851b181cc8a395def974e0dbf89958ffda817363c7fcf762e",
+  "control": {
+    "delivered": false,
+    "elapsed_s": 769.4607668600001,
+    "artifacts_s": 480.5568192819992,
+    "requests": 6,
+    "resolved_matches": 6,
+    "lead_prompt_sha256": "6fef9624fff5973362ae93e8b5749bd57995ad0d2506298d34cbf6da2373da90",
+    "tokens": {
+      "input": 103279,
+      "output": 16135,
+      "reasoning": 109708,
+      "cache_read": 2560,
+      "cache_write": 0
+    },
+    "build_tokens": {
+      "input": 61088,
+      "output": 16033,
+      "reasoning": 81750,
+      "cache_read": 2048,
+      "cache_write": 0
+    },
+    "review_tokens": {
+      "input": 42191,
+      "output": 102,
+      "reasoning": 27958,
+      "cache_read": 512,
+      "cache_write": 0
+    },
+    "review_retries": 0,
+    "prompt_bytes": 305515,
+    "sizes": {},
+    "worker_request_overlap_s": 179.68470591000005,
+    "served_model": null,
+    "cost": null,
+    "turns": [
+      {
+        "role": "lead",
+        "target": null,
+        "retry": null,
+        "invalid_verdict": null,
+        "start_s": 1.9111012930006837,
+        "end_s": 23.058294542999647,
+        "tokens": {
+          "input": 15048,
+          "output": 586,
+          "reasoning": 1234,
+          "cache_read": 256,
+          "cache_write": 0
+        }
+      },
+      {
+        "role": "index.html",
+        "target": null,
+        "retry": null,
+        "invalid_verdict": null,
+        "start_s": 23.133104427000944,
+        "end_s": 203.6569741409985,
+        "tokens": {
+          "input": 15688,
+          "output": 2450,
+          "reasoning": 17711,
+          "cache_read": 256,
+          "cache_write": 0
+        }
+      },
+      {
+        "role": "style.css",
+        "target": null,
+        "retry": null,
+        "invalid_verdict": null,
+        "start_s": 23.558993234997615,
+        "end_s": 480.5560547589994,
+        "tokens": {
+          "input": 14664,
+          "output": 7728,
+          "reasoning": 37809,
+          "cache_read": 1280,
+          "cache_write": 0
+        }
+      },
+      {
+        "role": "app.js",
+        "target": null,
+        "retry": null,
+        "invalid_verdict": null,
+        "start_s": 23.972268230998452,
+        "end_s": 320.59729025799606,
+        "tokens": {
+          "input": 15688,
+          "output": 5269,
+          "reasoning": 24996,
+          "cache_read": 256,
+          "cache_write": 0
+        }
+      },
+      {
+        "role": "review",
+        "target": null,
+        "retry": null,
+        "invalid_verdict": null,
+        "start_s": 480.5714599310013,
+        "end_s": 634.9675146539957,
+        "tokens": {
+          "input": 17927,
+          "output": 40,
+          "reasoning": 17016,
+          "cache_read": 256,
+          "cache_write": 0
+        }
+      },
+      {
+        "role": "review",
+        "target": null,
+        "retry": null,
+        "invalid_verdict": null,
+        "start_s": 635.0077710260011,
+        "end_s": 769.4606463090022,
+        "tokens": {
+          "input": 24264,
+          "output": 62,
+          "reasoning": 10942,
+          "cache_read": 256,
+          "cache_write": 0
+        }
+      }
+    ],
+    "inspection": {
+      "score": 98,
+      "counts": {
+        "passed": 56,
+        "failed": 1,
+        "skipped": 3
+      },
+      "hardFailures": [],
+      "failures": [
+        {
+          "viewport": "mobile",
+          "name": "tap_targets",
+          "status": "failed",
+          "weight": 6,
+          "hard": false,
+          "detail": "1/30 under 24x24: input#filter-accessible 20x20"
+        }
+      ],
+      "sha256": {
+        "index.html": "8101745d139703e7675b65cc9d41b97d287c30d3f3b667d681026b94751c179e",
+        "style.css": "dcdaa3b8888d4179f34474dd290a5029bc70f6df902b6b0801afee9e1f83e4b8",
+        "app.js": "ee46d63b63e84f3a2eb6c0033cf4b7fae97e27cf19256029e71bf99aafae6248"
+      }
+    }
+  },
+  "community": {
+    "delivered": false,
+    "elapsed_s": 1758.883228425002,
+    "artifacts_s": 1087.2906296,
+    "requests": 7,
+    "resolved_matches": 7,
+    "lead_prompt_sha256": "6fef9624fff5973362ae93e8b5749bd57995ad0d2506298d34cbf6da2373da90",
+    "tokens": {
+      "input": 125058,
+      "output": 14917,
+      "reasoning": 290851,
+      "cache_read": 1280,
+      "cache_write": 0
+    },
+    "build_tokens": {
+      "input": 65877,
+      "output": 14782,
+      "reasoning": 184178,
+      "cache_read": 512,
+      "cache_write": 0
+    },
+    "review_tokens": {
+      "input": 59181,
+      "output": 135,
+      "reasoning": 106673,
+      "cache_read": 768,
+      "cache_write": 0
+    },
+    "review_retries": 0,
+    "prompt_bytes": 373586,
+    "sizes": {},
+    "worker_request_overlap_s": 367.96928024599765,
+    "served_model": null,
+    "cost": null,
+    "turns": [
+      {
+        "role": "lead",
+        "target": null,
+        "retry": null,
+        "invalid_verdict": null,
+        "start_s": 3.130395665000833,
+        "end_s": 24.655122827000014,
+        "tokens": {
+          "input": 15307,
+          "output": 706,
+          "reasoning": 884,
+          "cache_read": 0,
+          "cache_write": 0
+        }
+      },
+      {
+        "role": "index.html",
+        "target": null,
+        "retry": null,
+        "invalid_verdict": null,
+        "start_s": 25.972155958999792,
+        "end_s": 394.1394432060006,
+        "tokens": {
+          "input": 16772,
+          "output": 2549,
+          "reasoning": 36408,
+          "cache_read": 256,
+          "cache_write": 0
+        }
+      },
+      {
+        "role": "style.css",
+        "target": null,
+        "retry": null,
+        "invalid_verdict": null,
+        "start_s": 26.077865676001238,
+        "end_s": 398.0970772540022,
+        "tokens": {
+          "input": 16772,
+          "output": 7591,
+          "reasoning": 30090,
+          "cache_read": 256,
+          "cache_write": 0
+        }
+      },
+      {
+        "role": "app.js",
+        "target": null,
+        "retry": null,
+        "invalid_verdict": null,
+        "start_s": 26.170162960002926,
+        "end_s": 1087.1887937970023,
+        "tokens": {
+          "input": 17026,
+          "output": 3936,
+          "reasoning": 116796,
+          "cache_read": 0,
+          "cache_write": 0
+        }
+      },
+      {
+        "role": "review",
+        "target": "index.html",
+        "retry": false,
+        "invalid_verdict": null,
+        "start_s": 394.1725160660026,
+        "end_s": 551.201005312003,
+        "tokens": {
+          "input": 18058,
+          "output": 32,
+          "reasoning": 17602,
+          "cache_read": 256,
+          "cache_write": 0
+        }
+      },
+      {
+        "role": "review",
+        "target": "style.css",
+        "retry": false,
+        "invalid_verdict": null,
+        "start_s": 398.1225499680004,
+        "end_s": 642.3845151050009,
+        "tokens": {
+          "input": 21454,
+          "output": 61,
+          "reasoning": 26578,
+          "cache_read": 256,
+          "cache_write": 0
+        }
+      },
+      {
+        "role": "review",
+        "target": "app.js",
+        "retry": false,
+        "invalid_verdict": null,
+        "start_s": 1087.3122896599998,
+        "end_s": 1756.943497113003,
+        "tokens": {
+          "input": 19669,
+          "output": 42,
+          "reasoning": 62493,
+          "cache_read": 256,
+          "cache_write": 0
+        }
+      }
+    ],
+    "inspection": {
+      "score": 98,
+      "counts": {
+        "passed": 56,
+        "failed": 1,
+        "skipped": 3
+      },
+      "hardFailures": [],
+      "failures": [
+        {
+          "viewport": "mobile",
+          "name": "tap_targets",
+          "status": "failed",
+          "weight": 6,
+          "hard": false,
+          "detail": "2/31 under 24x24: a 343x22, input#filter-accessible 20x20"
+        }
+      ],
+      "sha256": {
+        "index.html": "426bbe139871b215609cca9bb098c6c2f9cf9afaa73b42c919515d8b284a1e46",
+        "style.css": "b4f80c6168d1e1c72a12de79858a19b625c92c7955ba943eeea2ecef527b4325",
+        "app.js": "7dfec698bded3b139e3f1bb9f3a23cd2d0a25b1f2dcca20813848324d3ba060b"
+      }
+    }
+  },
+  "paired_delivery": false,
+  "community_change_percent": {},
+  "pairs": 1
+}

@@ -1,5 +1,8 @@
 # Sable Hollow: Community v4 vs plain OpenCode
 
+[Follow-up with overlapping reviews](OPT-REPORT.md): the build order
+reversed and neither team delivered in that pair.
+
 13 December 2026, Linux, OpenCode 2.5.0, Community `11bfdad` plus the
 timeout option in this change. **Community delivered; both generated
 sites passed the required browser checks.** No end-to-end speed ratio is
