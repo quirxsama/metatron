@@ -6,7 +6,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from team import Team, MODEL, artifact
+from team import Team, MODEL, artifact, verdict
 
 
 class Host:
@@ -44,6 +44,66 @@ class Host:
 
 
 class TeamTest(unittest.TestCase):
+    def test_negative_verdict_is_final_and_malformed_retry_is_bounded(self):
+        self.assertFalse(verdict('{"accepted":false,"reason":"missing controls"}'))
+        for bad in ['{"accepted":1,"reason":"yes"}', '{"accepted":true}', '[]',
+                    '{"accepted":true,"reason":" "}', 'not JSON']:
+            with self.assertRaises(ValueError):
+                verdict(bad)
+        with tempfile.TemporaryDirectory() as tmp:
+            team = Team(Path(tmp)/"run", "Data", ["a.txt","b.txt"], {},
+                        ROOT/"target/debug", "/usr/bin/true")
+            team.results["review"] = "invalid"
+            team.turns["review"] = {"retry":True}
+            with self.assertRaises(ValueError):
+                team.finish_review("review","head")
+
+    def test_review_overlaps_workers_and_only_invalid_verdict_is_retried(self):
+        class Delayed(Host):
+            def __init__(self):
+                super().__init__()
+                self.polls = 0
+                self.reviews = []
+
+            def state(self, session):
+                state = super().state(session)
+                if session in self.requests and self.roots[session].name == "worker-1":
+                    self.polls += 1
+                    state["busy"] = self.polls < 3
+                return state
+
+            def prompt(self, session, text):
+                if text.startswith("Independently"):
+                    self.reviews.append((session, text, self.polls))
+                return super().prompt(session, text)
+
+            def result(self, session):
+                r = super().result(session)
+                if self.reviews and session == self.reviews[0][0]:
+                    r["text"] = '{"accepted":true,"accepted":false}'
+                return r
+
+        with tempfile.TemporaryDirectory() as tmp:
+            team = Team(Path(tmp)/"run", "Keep labels.", ["a.txt","b.txt","c.txt"],
+                        {"icon.svg":"<svg>large fixture</svg>"}, ROOT/"target/debug", "/usr/bin/true")
+            team.client = Delayed()
+            team.run()
+            reviews = team.client.reviews
+            self.assertEqual(len(reviews), 5)
+            self.assertLess(reviews[1][2], 3)
+            self.assertNotIn("large fixture", reviews[0][1])
+            self.assertIn("large fixture", reviews[-1][1])
+            self.assertEqual(len(team.client.requests), 9)
+
+    def test_invalid_json_artifact_stops_before_its_review(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            team = Team(Path(tmp)/"run", "Data", ["a.json","b.json"], {},
+                        ROOT/"target/debug", "/usr/bin/true")
+            team.client = Host()
+            with self.assertRaises(ValueError):
+                team.run()
+            self.assertEqual(len(team.client.requests), 3)
+
     def test_only_a_single_file_can_be_materialized(self):
         for bad in ["plain", "```js\nx\n```\nnotes", "```\nx\n```\n```\ny\n```",
                     "```\n\ufeffx\n```", "```\n" + "x" * 24576 + "\n```"]:

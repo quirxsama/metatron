@@ -12,6 +12,14 @@ def read(path):
     return json.loads(path.read_text(encoding="utf8"))
 
 
+def tokens(turns):
+    counts = {}
+    for key in FIELDS:
+        values = [(t.get("tokens") or {}).get(key) for t in turns]
+        counts[key] = sum(values) if values and all(type(v) is int and v >= 0 for v in values) else None
+    return counts
+
+
 def summarize(root):
     data = read(root / "metrics.json")
     turns = list(data["turns"].values())
@@ -19,15 +27,16 @@ def summarize(root):
         raise ValueError("Missing lead")
     if any(t.get("model") not in (MODEL, None) for t in turns):
         raise ValueError("Different resolved model")
-    counts = {}
-    for key in FIELDS:
-        values = [(t.get("tokens") or {}).get(key) for t in turns]
-        counts[key] = sum(values) if all(type(v) is int and v >= 0 for v in values) else None
+    reviews = [t for t in turns if t["role"] == "review"]
+    build = [t for t in turns if t["role"] != "review"]
+    retries = [t for t in reviews if t.get("retry")]
     product = root / "product"
     sizes = {name: (product / name).stat().st_size for name in ("index.html", "style.css", "app.js")
              if (product / name).is_file()}
     delivered = (root / "delivery.json").exists()
-    if delivered and (len(sizes) != 3 or len(turns) != 8 or
+    if delivered and (len(sizes) != 3 or len(turns) != 8 + len(retries) or
+                      len(reviews) != 4 + len(retries) or
+                      sorted(t["role"] for t in build) != ["app.js", "index.html", "lead", "style.css"] or
                       any(t.get("model") != MODEL for t in turns)):
         raise ValueError("Partial evidence for a claimed delivery")
     workers = [t for t in turns if t["role"] not in ("lead", "review")]
@@ -36,10 +45,13 @@ def summarize(root):
         overlap = max(0, min(t["end_s"] for t in workers) - max(t["start_s"] for t in workers))
     return dict(delivered=delivered, elapsed_s=data["elapsed_s"], artifacts_s=data.get("artifacts_s"),
                 requests=len(turns), resolved_matches=sum(t.get("model") == MODEL for t in turns),
-                lead_prompt_sha256=turns[0]["prompt_sha256"], tokens=counts,
+                lead_prompt_sha256=turns[0]["prompt_sha256"], tokens=tokens(turns),
+                build_tokens=tokens(build) if len(build) == 4 else None,
+                review_tokens=tokens(reviews), review_retries=len(retries),
                 prompt_bytes=sum(t["prompt_bytes"] for t in turns), sizes=sizes,
                 worker_request_overlap_s=overlap, served_model=None, cost=None,
-                turns=[{key: t.get(key) for key in ("role", "start_s", "end_s", "tokens")}
+                turns=[{key: t.get(key) for key in ("role", "target", "retry", "invalid_verdict",
+                                                    "start_s", "end_s", "tokens")}
                        for t in turns])
 
 

@@ -19,3 +19,15 @@ role timings, request bytes and each reported token counter separately. Compare
 delivery speed only when both pass. Inspect rejected artifacts separately,
 without editing them. Unknowns stay null. Provider caches, stochastic responses
 and service load are uncontrolled. This is not a statistical speed estimate.
+
+## Pipelined follow-up
+
+Keep the original trials intact. Run the updated Community driver first,
+then the plain control sequentially at 1,200 seconds. The new driver times
+each request from submission, not the whole batch. Its file reviews can
+overlap generation; a malformed verdict can incur a single new session
+per target (12 turns maximum vs 8 control). The control is unchanged.
+Use role labels rather than the first four responses to measure generation,
+and never sum overlapping review durations as elapsed time. Report total
+elapsed time, time to files, per-stage counters and acceptance independently.
+This evaluates a bundle of changes; it cannot isolate scheduling effects.
